@@ -16,6 +16,7 @@
 <div class="scan-layout">
 
   <div>
+    {% if scan.image_path %}
     <div class="scan-img-wrap">
       <img
         src="{{ url_for('my_scan_image', scan_id=scan.id) }}"
@@ -23,6 +24,7 @@
         onerror="this.parentElement.innerHTML='<p class=\'scan-img-missing\'>Image file not found on disk</p>'"
       >
     </div>
+    {% endif %}
     {% if scan.ocr_raw_text %}
     <p class="section-head scan-section-head">What OCR detected</p>
     <div class="ocr-block">{{ scan.ocr_raw_text }}</div>

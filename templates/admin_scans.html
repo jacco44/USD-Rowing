@@ -60,6 +60,7 @@
       {% set sid = s.id %}
       <tr>
         <td>
+          {% if s.image_path %}
           <a href="{{ url_for('admin_scan_detail', scan_id=sid) }}">
             <img
               src="{{ url_for('admin_scan_image', scan_id=sid) }}"
@@ -69,6 +70,7 @@
               onerror="this.style.display='none'"
             >
           </a>
+          {% endif %}
         </td>
         <td style="font-variant-numeric:tabular-nums;font-size:0.82rem;color:var(--text-muted)">
           {{ s.sender_phone }}

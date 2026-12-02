@@ -1605,7 +1605,7 @@ def my_scans_list():
             cur = conn.cursor(dictionary=True)
             cur.execute(
                 """
-                SELECT s.id, s.received_at, s.status, s.sender_phone,
+                SELECT s.id, s.image_path, s.received_at, s.status, s.sender_phone,
                        s.detected_split_seconds, s.detected_distance_meters, s.workout_id,
                        w.workout_date, w.avg_split_seconds AS logged_split,
                        w.distance_meters AS logged_distance, w.duration_seconds AS logged_duration,

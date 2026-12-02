@@ -30,6 +30,7 @@
       {% set dur = effective_workout_duration(s.logged_duration, logged_dist, logged_split|float if logged_split is not none else none) %}
       <tr>
         <td>
+          {% if s.image_path %}
           <a href="{{ url_for('my_scan_detail', scan_id=sid) }}">
             <img
               src="{{ url_for('my_scan_image', scan_id=sid) }}"
@@ -39,6 +40,7 @@
               onerror="this.style.display='none'"
             >
           </a>
+          {% endif %}
         </td>
         <td style="font-size:0.84rem;color:var(--text-muted);white-space:nowrap">
           {{ s.received_at.strftime('%b %d, %Y %H:%M') if s.received_at else '—' }}

@@ -12,7 +12,7 @@ require('dotenv').config();
 const MEDIA_DIR = path.resolve(
   process.env.WA_MEDIA_DIR || path.join(__dirname, 'media')
 );
-const GROUP_NAME = process.env.WA_GROUP_NAME || 'Workouts 26-27';
+const GROUP_NAME = process.env.WA_GROUP_NAME || 'Workouts';
 const INITIAL_LIMIT = parseInt(process.env.INITIAL_SCRAPE_LIMIT || '100', 10);
 const AUTO_OCR = process.env.AUTO_OCR !== '0';
 const PROJECT_ROOT = path.resolve(__dirname, '..');
@@ -54,37 +54,45 @@ function getPool() {
 }
 
 // ── Automatic OCR (AWS Textract via run_ocr.py) ─────────────────────────────
+const _ocrJobs = [];
+
 function triggerOcr(scanId) {
-  if (!AUTO_OCR) return;
+  if (!AUTO_OCR) return Promise.resolve();
   if (!fs.existsSync(RUN_OCR_SCRIPT)) {
     log('WARN', `AUTO_OCR enabled but ${RUN_OCR_SCRIPT} not found`);
-    return;
+    return Promise.resolve();
   }
 
-  const child = spawn(PYTHON_BIN, [RUN_OCR_SCRIPT, String(scanId)], {
-    cwd: PROJECT_ROOT,
-    env: process.env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-    windowsHide: true,
-  });
+  const job = new Promise((resolve) => {
+    const child = spawn(PYTHON_BIN, [RUN_OCR_SCRIPT, String(scanId)], {
+      cwd: PROJECT_ROOT,
+      env: process.env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
 
-  let stdout = '';
-  let stderr = '';
-  child.stdout.on('data', (chunk) => { stdout += chunk; });
-  child.stderr.on('data', (chunk) => { stderr += chunk; });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
 
-  child.on('close', (code) => {
-    const detail = (stdout || stderr).trim();
-    if (code === 0) {
-      log('INFO', `OCR complete for scan #${scanId}${detail ? `: ${detail}` : ''}`);
-    } else {
-      log('WARN', `OCR failed for scan #${scanId} (exit ${code})${detail ? `: ${detail}` : ''}`);
-    }
-  });
+    child.on('close', (code) => {
+      const detail = (stdout || stderr).trim();
+      if (code === 0) {
+        log('INFO', `OCR complete for scan #${scanId}${detail ? `: ${detail}` : ''}`);
+      } else {
+        log('WARN', `OCR failed for scan #${scanId} (exit ${code})${detail ? `: ${detail}` : ''}`);
+      }
+      resolve();
+    });
 
-  child.on('error', (err) => {
-    log('ERROR', `Could not start OCR for scan #${scanId}:`, err.message);
+    child.on('error', (err) => {
+      log('ERROR', `Could not start OCR for scan #${scanId}:`, err.message);
+      resolve();
+    });
   });
+  _ocrJobs.push(job);
+  return job;
 }
 
 // ── WhatsApp client ─────────────────────────────────────────────────────────
@@ -104,7 +112,7 @@ const client = new Client({
       '--no-zygote',
       '--disable-gpu',
     ],
-    headless: true,
+    headless: process.env.WA_HEADLESS === '0' ? false : true,
   },
 });
 
@@ -122,10 +130,25 @@ client.on('disconnected', (reason) => {
   log('WARN', 'Client disconnected:', reason);
 });
 
+let _readyTimer = null;
+
 client.on('ready', async () => {
+  if (_readyTimer) clearTimeout(_readyTimer);
   log('INFO', `Client ready — watching group "${GROUP_NAME}"`);
   if (INITIAL_LIMIT > 0) {
-    await scrapeRecent().catch((e) => log('ERROR', 'Initial scrape failed:', e.message));
+    await scrapeRecent().catch((e) => log('ERROR', 'Initial scrape failed:', e && e.stack ? e.stack : String(e)));
+  }
+  if (process.env.SCAN_ONCE === '1') {
+    if (_ocrJobs.length) {
+      log('INFO', `Waiting for ${_ocrJobs.length} OCR job(s)`);
+      await Promise.all(_ocrJobs);
+    }
+    log('INFO', 'One-shot scan complete, closing');
+    await Promise.race([
+      client.destroy(),
+      new Promise((resolve) => setTimeout(resolve, 5000)),
+    ]);
+    process.exit(0);
   }
 });
 
@@ -194,27 +217,231 @@ async function saveMedia(msg) {
 }
 
 // ── Initial backfill ────────────────────────────────────────────────────────
+async function listWorkoutImages() {
+  return client.pupPage.evaluate(async (groupName, limit) => {
+    const models = window.require('WAWebCollections').Chat.getModelsArray();
+    const names = models
+      .map((c) => c.name || c.formattedTitle || '')
+      .filter(Boolean);
+    const chat = models.find((c) => (c.name || c.formattedTitle) === groupName);
+    if (!chat) return { found: false, names: names.slice(0, 40) };
+
+    try {
+      await window.require('WAWebCmd').Cmd.openChatBottom({ chat });
+    } catch (err) {
+      /* opening the chat is only needed to pull older history */
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+
+    const keep = (m) => m && !m.isNotification;
+    let msgs = chat.msgs ? chat.msgs.getModelsArray().filter(keep) : [];
+    if (limit > 0) {
+      let stalls = 0;
+      while (msgs.length < limit && stalls < 3) {
+        const before = msgs.length;
+        const loaded = await window
+          .require('WAWebChatLoadMessages')
+          .loadEarlierMsgs({ chat });
+        if (loaded && loaded.length) {
+          msgs = [...loaded.filter(keep), ...msgs];
+        }
+        msgs = chat.msgs ? chat.msgs.getModelsArray().filter(keep) : msgs;
+        if (msgs.length === before) stalls += 1;
+        else stalls = 0;
+      }
+      if (msgs.length > limit) {
+        msgs.sort((a, b) => ((a.t || 0) > (b.t || 0) ? 1 : -1));
+        msgs = msgs.slice(msgs.length - limit);
+      }
+    }
+
+    const wid = (value) => {
+      if (!value) return '';
+      if (typeof value === 'string') return value;
+      if (value._serialized) return String(value._serialized);
+      try {
+        const text = typeof value.toString === 'function' ? value.toString() : '';
+        if (text && text !== '[object Object]') return text;
+      } catch (err) {
+        /* fall through to the parts below */
+      }
+      if (value.remote && value.id) {
+        const remote = value.remote._serialized || value.remote.user || String(value.remote);
+        const participant = value.participant
+          ? (value.participant._serialized || value.participant.user || '')
+          : '';
+        return `${value.fromMe ? 'true' : 'false'}_${remote}_${value.id}${participant ? '_' + participant : ''}`;
+      }
+      return value.user ? String(value.user) : '';
+    };
+    const counts = {};
+    for (const m of msgs) counts[m.type || 'unknown'] = (counts[m.type || 'unknown'] || 0) + 1;
+    const images = msgs
+      .filter((m) => {
+        const type = m.type || '';
+        const mime = m.mimetype || '';
+        return type === 'image' || type === 'sticker' || mime.startsWith('image/') || !!m.isMedia;
+      })
+      .map((m) => ({
+        id: wid(m.id),
+        t: m.t || 0,
+        author: wid(m.author) || wid(m.from),
+        mimetype: m.mimetype || 'image/jpeg',
+      }))
+      .filter((m) => m.id);
+
+    const sample = msgs.find((m) => m.type === 'image');
+    let sampleId = null;
+    if (sample) {
+      sampleId = {
+        resolved: wid(sample.id),
+        idType: typeof sample.id,
+        keys: sample.id && typeof sample.id === 'object' ? Object.keys(sample.id).slice(0, 12) : [],
+      };
+    }
+    return { found: true, messageCount: msgs.length, types: counts, images, sampleId };
+  }, GROUP_NAME, INITIAL_LIMIT);
+}
+
+async function downloadImage(msgId) {
+  return client.pupPage.evaluate(async (id) => {
+    const detail = (err) => String(err && (err.stack || err.message || err));
+    let msg;
+    try {
+      msg = window.require('WAWebCollections').Msg.get(id);
+      if (!msg) {
+        const looked = await window.require('WAWebCollections').Msg.getMessagesById([id]);
+        msg = looked && looked.messages && looked.messages[0];
+      }
+    } catch (err) {
+      return { error: detail(err), step: 'get' };
+    }
+    if (!msg) return { error: 'message not in store', step: 'get' };
+    const stage = msg.mediaData && msg.mediaData.mediaStage;
+    if (!msg.mediaData) return { error: 'no mediaData', step: 'media', type: msg.type };
+    if (stage === 'REUPLOADING') return { error: 'media expired', step: 'stage', stage };
+
+    if (stage !== 'RESOLVED') {
+      try {
+        await msg.downloadMedia({ downloadEvenIfExpensive: true, rmrReason: 1 });
+      } catch (err) {
+        return {
+          error: detail(err),
+          step: 'downloadMedia',
+          stage,
+          keys: Object.keys(msg.mediaData).slice(0, 20),
+        };
+      }
+    }
+    const nextStage = msg.mediaData.mediaStage;
+    if (String(nextStage).includes('ERROR') || nextStage === 'FETCHING') {
+      return { error: 'media not ready', step: 'stage', stage: nextStage };
+    }
+
+    const toBase64 = async (bytes) => window.WWebJS.arrayBufferToBase64Async(bytes);
+    const blobSource = msg.mediaData.mediaBlob || msg.mediaObject;
+    if (blobSource && typeof blobSource.arrayBuffer === 'function') {
+      try {
+        const data = await toBase64(await blobSource.arrayBuffer());
+        if (data) return { data, mimetype: 'image/jpeg' };
+      } catch (err) {
+        /* try the download manager next */
+      }
+    }
+
+    const mockQpl = { addAnnotations() { return this; }, addPoint() { return this; } };
+    const attempts = [msg.type, 'document', 'image'];
+    let lastError = 'download failed';
+    for (const type of attempts) {
+      try {
+        const decrypted = await window.require('WAWebDownloadManager').downloadManager.downloadAndMaybeDecrypt({
+          directPath: msg.directPath,
+          encFilehash: msg.encFilehash,
+          filehash: msg.filehash,
+          mediaKey: msg.mediaKey,
+          mediaKeyTimestamp: msg.mediaKeyTimestamp,
+          type,
+          signal: new AbortController().signal,
+          downloadQpl: mockQpl,
+        });
+        const data = await toBase64(decrypted);
+        return { data, mimetype: (msg.mimetype && msg.mimetype.startsWith('image/')) ? msg.mimetype : 'image/jpeg' };
+      } catch (err) {
+        lastError = detail(err);
+      }
+    }
+    return {
+      error: lastError,
+      step: 'decrypt',
+      stage: msg.mediaData.mediaStage,
+      hasDirectPath: !!msg.directPath,
+      hasKey: !!msg.mediaKey,
+      mediaKeys: Object.keys(msg.mediaData).slice(0, 25),
+    };
+  }, msgId);
+}
+
+async function saveDownloadedImage(image, media) {
+  const senderPhone = String(image.author || '')
+    .replace(/@c\.us$/, '')
+    .replace(/@g\.us$/, '')
+    .replace(/@lid$/, '');
+  const msgId = image.id;
+  const safeId = msgId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const db = getPool();
+  const [existing] = await db.execute(
+    'SELECT id FROM pending_whatsapp_scans WHERE wa_message_id = ?',
+    [msgId]
+  );
+  if (existing.length > 0) return existing[0].id;
+
+  const ext = (media.mimetype || 'image/jpeg').split('/')[1].split(';')[0] || 'jpg';
+  const filename = `${safeId}.${ext}`;
+  const filepath = path.join(MEDIA_DIR, filename);
+  fs.writeFileSync(filepath, Buffer.from(media.data, 'base64'));
+
+  const receivedAt = new Date((image.t || 0) * 1000)
+    .toISOString()
+    .slice(0, 19)
+    .replace('T', ' ');
+  const [result] = await db.execute(
+    `INSERT INTO pending_whatsapp_scans
+       (image_path, sender_phone, received_at, wa_message_id)
+     VALUES (?, ?, ?, ?)`,
+    [filepath, senderPhone, receivedAt, msgId]
+  );
+  const scanId = result.insertId;
+  log('INFO', `Saved image from ${senderPhone} → ${filename} (scan #${scanId})`);
+  if (scanId) triggerOcr(scanId);
+  return scanId;
+}
+
 async function scrapeRecent() {
   log('INFO', `Back-filling up to ${INITIAL_LIMIT} messages from "${GROUP_NAME}"...`);
-  const chats = await client.getChats();
-  const group = chats.find((c) => c.isGroup && c.name === GROUP_NAME);
-  if (!group) {
-    log('WARN', `Group "${GROUP_NAME}" not found. Check WA_GROUP_NAME in .env`);
+  const summary = await listWorkoutImages();
+  if (!summary.found) {
+    log('WARN', `Group "${GROUP_NAME}" not found. Visible chats: ${(summary.names || []).join(', ') || '(none)'}`);
     return;
   }
 
-  const messages = await group.fetchMessages({ limit: INITIAL_LIMIT });
-  log('INFO', `Found ${messages.length} messages, processing images...`);
-
+  log(
+    'INFO',
+    `Found ${summary.messageCount} messages, ${summary.images.length} images, types ${JSON.stringify(summary.types || {})}, sample ${JSON.stringify(summary.sampleId || null)}`
+  );
   let saved = 0;
   let skipped = 0;
-  for (const msg of messages) {
-    if (!msg.hasMedia) continue;
+  for (const image of summary.images) {
     try {
-      await saveMedia(msg);
+      const media = await downloadImage(image.id);
+      if (!media || !media.data) {
+        log('WARN', `No media for ${image.id}:`, JSON.stringify(media));
+        skipped++;
+        continue;
+      }
+      await saveDownloadedImage(image, media);
       saved++;
     } catch (err) {
-      log('WARN', `Could not save message ${msg.id._serialized}:`, err.message);
+      log('WARN', `Could not save message ${image.id}:`, err && err.stack ? err.stack : String(err));
       skipped++;
     }
   }
@@ -225,4 +452,10 @@ async function scrapeRecent() {
 log('INFO', `Starting WhatsApp scraper for group "${GROUP_NAME}"`);
 log('INFO', `Media directory: ${MEDIA_DIR}`);
 log('INFO', `Automatic OCR: ${AUTO_OCR ? 'on' : 'off'} (${PYTHON_BIN} ${RUN_OCR_SCRIPT})`);
+if (process.env.SCAN_ONCE === '1') {
+  _readyTimer = setTimeout(() => {
+    log('ERROR', 'One-shot scan timed out before the WhatsApp client was ready. If a QR code was printed, scan it with the phone linked to this account and run the scan again.');
+    process.exit(2);
+  }, 300000);
+}
 client.initialize();

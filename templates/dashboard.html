@@ -74,7 +74,7 @@
   <p class="goal-plan-gap">
     You're <strong>{{ "%.1f"|format(goal_plan.gap_2k_seconds) }}s</strong> off your goal 2k.
     {% if goal_plan.steady_minutes_per_week %}
-      Aim for <strong>{{ format_minutes(goal_plan.steady_minutes_per_week) }}</strong> of steady-state rowing per week
+      Aim for <strong>{{ format_minutes(goal_plan.steady_minutes_per_week) }}</strong> of extra steady-state erging/berging per week
       (zone 2, ~{{ workout_types[goal_plan.steady_key].header if goal_plan.steady_key in workout_types else '+18"' }} split).
     {% endif %}
   </p>

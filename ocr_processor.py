@@ -118,6 +118,36 @@ def extract_distance(text: str) -> int | None:
     return None
 
 
+def _discard_read_image(image_path: str) -> bool:
+    """Delete a screenshot after its text has been stored. Never deletes directories."""
+    path = Path(image_path)
+    try:
+        if not path.is_file():
+            return False
+        path.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def _clear_image_path(cur, conn, scan_id: int) -> None:
+    try:
+        cur.execute(
+            "UPDATE pending_whatsapp_scans SET image_path = NULL WHERE id = %s",
+            (scan_id,),
+        )
+        conn.commit()
+    except mysql.connector.Error as err:
+        if getattr(err, "errno", None) != 1048:
+            raise
+        conn.rollback()
+        cur.execute(
+            "UPDATE pending_whatsapp_scans SET image_path = '' WHERE id = %s",
+            (scan_id,),
+        )
+        conn.commit()
+
+
 def run_ocr(image_path: str) -> str:
     """
     Run AWS Textract DetectDocumentText on an image and return all detected
@@ -370,8 +400,11 @@ def process_scan(scan_id: int) -> dict[str, Any]:
         if not scan:
             return {"error": "Scan not found"}
 
-        image_path = scan["image_path"]
-        if not Path(image_path).exists():
+        image_path = scan.get("image_path") or ""
+        already_read = bool((scan.get("ocr_raw_text") or "").strip())
+        if not image_path or not Path(image_path).is_file():
+            if already_read:
+                return {"error": "Image was removed after it was read"}
             cur.execute(
                 "UPDATE pending_whatsapp_scans "
                 "SET status='rejected', admin_notes='Image file missing', processed_at=NOW() "
@@ -427,6 +460,9 @@ def process_scan(scan_id: int) -> dict[str, Any]:
             (ocr_text, split_seconds, distance_meters, matched_username, new_status, scan_id),
         )
         conn.commit()
+
+        if ocr_text.strip() and _discard_read_image(image_path):
+            _clear_image_path(cur, conn, scan_id)
 
         return {
             "ocr_text": ocr_text,

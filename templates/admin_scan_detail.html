@@ -101,6 +101,7 @@
 
   {# ── Left: image + OCR text ─────────────────────────────────────────── #}
   <div>
+    {% if scan.image_path %}
     <div class="scan-img-wrap">
       <img
         src="{{ url_for('admin_scan_image', scan_id=scan.id) }}"
@@ -108,8 +109,9 @@
         onerror="this.parentElement.innerHTML='<p style=\'padding:2rem;color:var(--text-muted);text-align:center\'>Image file not found on disk</p>'"
       >
     </div>
+    {% endif %}
 
-    {% if scan.status in ('pending', 'no_user', 'matched') %}
+    {% if scan.image_path and scan.status in ('pending', 'no_user', 'matched') %}
     <form method="post" action="{{ url_for('admin_scan_process', scan_id=scan.id) }}" style="margin-top:0.75rem">
       <button type="submit" class="btn-sm btn-edit" style="font-size:0.82rem;padding:0.4rem 0.9rem">
         {% if scan.ocr_raw_text %}Re-run OCR{% else %}Run OCR{% endif %}
