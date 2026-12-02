@@ -1,8 +1,8 @@
 """Delete every login and put every roster name back on the signup list.
 
-Run this on the server, from the project directory, with the same
-DOSQL_USER, DOSQL_PASSWORD, DOSQL_HOST, DOSQL_DATABASE, and DOSQL_PORT
-values the site uses. Workout rows are left in place.
+Run this on the server, from the project directory. It reads
+wa_scraper/.env (DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME, DB_SSL),
+the same names the scraper uses. Workout rows are left in place.
 
     python scripts/reset_accounts.py
 """
@@ -16,7 +16,7 @@ from database import get_db_connection
 
 conn = get_db_connection()
 if conn is None:
-    raise SystemExit("Could not connect. Set the DOSQL_* variables for this shell, then run it again.")
+    raise SystemExit("Could not connect. Check DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME, and DB_SSL in wa_scraper/.env.")
 
 cur = conn.cursor()
 cur.execute("SELECT COUNT(*) FROM rowing_users")
