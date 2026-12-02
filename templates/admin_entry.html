@@ -1,0 +1,53 @@
+{% extends "layout_app.html" %}
+{% block title %}Edit entry · USD Men's Rowing{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">Edit entry #{{ entry.id }}</h1>
+  <p class="page-sub">{{ entry.username }} · rejected entries count nowhere. SkiErg and BikeErg stay stored and stay out of every total.</p>
+</div>
+<form class="panel glass form-panel" method="post">
+  <label class="field">
+    <span class="field-label">Session date</span>
+    <input type="date" name="workout_date" required value="{{ entry.workout_date }}">
+  </label>
+  <label class="field">
+    <span class="field-label">Meters</span>
+    <input type="number" name="distance_meters" min="0" value="{{ entry.distance_meters or 0 }}">
+  </label>
+  <label class="field">
+    <span class="field-label">Average split /500m</span>
+    <input type="text" name="avg_split" required value="{{ format_split(entry.avg_split_seconds|float) if entry.avg_split_seconds is not none else '' }}">
+  </label>
+  <label class="field">
+    <span class="field-label">Machine</span>
+    <select name="machine">
+      {% for value, label in [('rower', 'RowErg — counts'), ('skierg', 'SkiErg — not counted'), ('bikeerg', 'BikeErg — not counted')] %}
+      <option value="{{ value }}" {% if (entry.machine or 'rower') == value %}selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label class="field">
+    <span class="field-label">Break workout</span>
+    <select name="break_workout_key">
+      <option value="other" {% if not entry.break_workout_key %}selected{% endif %}>Other / not in the set</option>
+      {% for workout in workouts %}
+      <option value="{{ workout.key }}" {% if entry.break_workout_key == workout.key %}selected{% endif %}>{{ workout.name }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label class="field">
+    <span class="field-label">Status</span>
+    <select name="entry_status">
+      {% for status in ['accepted', 'flagged', 'rejected'] %}
+      <option value="{{ status }}" {% if (entry.entry_status or 'accepted') == status %}selected{% endif %}>{{ status }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label class="field">
+    <span class="field-label">Concept2 logbook link</span>
+    <input type="url" name="logbook_url" value="{{ entry.logbook_url or '' }}">
+  </label>
+  <button type="submit" class="btn-primary">Save entry</button>
+  <a href="{{ url_for('admin_competition') }}">Back</a>
+</form>
+{% endblock %}

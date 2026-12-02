@@ -12,7 +12,7 @@ require('dotenv').config();
 const MEDIA_DIR = path.resolve(
   process.env.WA_MEDIA_DIR || path.join(__dirname, 'media')
 );
-const GROUP_NAME = process.env.WA_GROUP_NAME || 'Workouts';
+const GROUP_NAME = process.env.WA_GROUP_NAME || 'Workouts 26-27';
 const INITIAL_LIMIT = parseInt(process.env.INITIAL_SCRAPE_LIMIT || '100', 10);
 const AUTO_OCR = process.env.AUTO_OCR !== '0';
 const PROJECT_ROOT = path.resolve(__dirname, '..');
@@ -150,6 +150,10 @@ client.on('ready', async () => {
     ]);
     process.exit(0);
   }
+  await pollPrivateScans().catch((e) => log('ERROR', 'Private scan poll failed:', e.message));
+  setInterval(() => {
+    pollPrivateScans().catch((e) => log('ERROR', 'Private scan poll failed:', e.message));
+  }, 20000);
 });
 
 // Fires for every new message received by this account.
@@ -165,60 +169,96 @@ client.on('message', async (msg) => {
   }
 });
 
-// ── Core save logic ─────────────────────────────────────────────────────────
-async function saveMedia(msg) {
-  // Sender: in a group, msg.author is the individual member JID.
-  // msg.from is the group JID itself.
-  const senderJid = msg.author || msg.from;
-  const senderPhone = senderJid.replace(/@c\.us$/, '').replace(/@g\.us$/, '');
+function phoneDigits(value) {
+  return String(value || '').replace(/\D/g, '');
+}
 
-  // Stable per-message filename using the serialised message id
-  const msgId = msg.id._serialized;
-  const safeId = msgId.replace(/[^a-zA-Z0-9_-]/g, '_');
+function samePhone(left, right) {
+  const a = phoneDigits(left);
+  const b = phoneDigits(right);
+  if (a.length < 10 || b.length < 10) return false;
+  return a.slice(-10) === b.slice(-10);
+}
 
-  // Deduplicate: skip if we already stored this message id
-  const db = getPool();
-  const [existing] = await db.execute(
-    'SELECT id FROM pending_whatsapp_scans WHERE wa_message_id = ?',
-    [msgId]
-  );
-  if (existing.length > 0) return; // already stored
-
-  const media = await msg.downloadMedia();
-  if (!media) return;
-
-  const mimeType = media.mimetype || '';
-  if (!mimeType.startsWith('image/')) return; // only images
-
-  const ext = mimeType.split('/')[1].split(';')[0] || 'jpg';
-  const filename = `${safeId}.${ext}`;
-  const filepath = path.join(MEDIA_DIR, filename);
-
-  fs.writeFileSync(filepath, Buffer.from(media.data, 'base64'));
-
-  // WhatsApp timestamp is Unix seconds
-  const receivedAt = new Date(msg.timestamp * 1000)
-    .toISOString()
-    .slice(0, 19)
-    .replace('T', ' ');
-
-  const [result] = await db.execute(
-    `INSERT INTO pending_whatsapp_scans
-       (image_path, sender_phone, received_at, wa_message_id)
-     VALUES (?, ?, ?, ?)`,
-    [filepath, senderPhone, receivedAt, msgId]
-  );
-
-  const scanId = result.insertId;
-  log('INFO', `Saved image from ${senderPhone} → ${filename} (scan #${scanId})`);
-  if (scanId) {
-    triggerOcr(scanId);
+// WhatsApp now hands group authors out as opaque @lid ids. The real number
+// lives behind WAWebLidMigrationUtils.toPn inside the logged-in page.
+async function resolvePhoneFromJid(jid) {
+  if (!jid || !client.pupPage) return '';
+  try {
+    return await client.pupPage.evaluate((raw) => {
+      const digits = (value) => String(value || '').replace(/\D/g, '');
+      const textOf = (value) => {
+        if (!value) return '';
+        if (typeof value === 'string') return value;
+        if (value._serialized) return String(value._serialized);
+        if (value.user) return String(value.user);
+        try {
+          const text = typeof value.toString === 'function' ? value.toString() : '';
+          if (text && text !== '[object Object]') return text;
+        } catch (err) { /* ignore */ }
+        return '';
+      };
+      const asPhone = (value, lidDigits) => {
+        const phone = digits(textOf(value));
+        if (phone.length < 10 || phone.length > 15) return '';
+        if (lidDigits && phone === lidDigits) return '';
+        return phone;
+      };
+      const lidDigits = digits(String(raw).split('@')[0]);
+      try {
+        const factory = window.require('WAWebWidFactory');
+        const jidText = String(raw).includes('@') ? String(raw) : `${raw}@lid`;
+        const wid = factory.createWid(jidText);
+        const isLid = typeof wid.isLid === 'function' ? wid.isLid() : jidText.endsWith('@lid');
+        if (!isLid) {
+          const phone = asPhone(wid.user || raw, '');
+          if (phone) return phone;
+        } else {
+          const { toPn } = window.require('WAWebLidMigrationUtils');
+          const phone = asPhone(toPn(wid), lidDigits);
+          if (phone) return phone;
+        }
+      } catch (err) { /* try the contact record */ }
+      try {
+        const store = window.require('WAWebCollections').Contact;
+        const contact = store.get(raw) || store.get(String(raw).includes('@') ? raw : `${raw}@lid`);
+        const phone = asPhone(contact && contact.phoneNumber, lidDigits);
+        if (phone) return phone;
+      } catch (err) { /* unresolved */ }
+      return '';
+    }, jid);
+  } catch (err) {
+    log('WARN', 'Phone resolve failed:', err.message);
+    return '';
   }
 }
 
+// ── Core save logic ─────────────────────────────────────────────────────────
+async function saveMedia(msg) {
+  const msgId = msg.id && msg.id._serialized;
+  if (!msgId) return;
+  const author = msg.author || msg.from || '';
+  const phone = await resolvePhoneFromJid(author);
+  const image = { id: msgId, t: msg.timestamp || 0, author, phone };
+  const media = await downloadImage(msgId);
+  if (media && media.data) {
+    await saveDownloadedImage(image, media);
+    return;
+  }
+  const libraryMedia = await msg.downloadMedia();
+  if (!libraryMedia || !(libraryMedia.mimetype || '').startsWith('image/')) {
+    log('WARN', `No image for ${msgId}`);
+    return;
+  }
+  await saveDownloadedImage(image, libraryMedia);
+}
+
 // ── Initial backfill ────────────────────────────────────────────────────────
-async function listWorkoutImages() {
-  return client.pupPage.evaluate(async (groupName, limit) => {
+async function listWorkoutImages(options = {}) {
+  const limit = options.limit == null ? INITIAL_LIMIT : options.limit;
+  const sinceUnix = options.sinceUnix || 0;
+  const phoneFilter = options.phone || '';
+  return client.pupPage.evaluate(async (groupName, limit, sinceUnix, phoneFilter) => {
     const models = window.require('WAWebCollections').Chat.getModelsArray();
     const names = models
       .map((c) => c.name || c.formattedTitle || '')
@@ -234,20 +274,40 @@ async function listWorkoutImages() {
     await new Promise((resolve) => setTimeout(resolve, 2500));
 
     const keep = (m) => m && !m.isNotification;
-    let msgs = chat.msgs ? chat.msgs.getModelsArray().filter(keep) : [];
-    if (limit > 0) {
+    const refresh = () => (chat.msgs ? chat.msgs.getModelsArray().filter(keep) : []);
+    let msgs = refresh();
+    const oldestOf = (list) => list.reduce((min, m) => {
+      const t = m.t || 0;
+      if (!t) return min;
+      return !min || t < min ? t : min;
+    }, 0);
+    const pullEarlier = async () => {
+      const before = msgs.length;
+      const loaded = await window.require('WAWebChatLoadMessages').loadEarlierMsgs({ chat });
+      if (loaded && loaded.length) msgs = [...loaded.filter(keep), ...msgs];
+      msgs = refresh();
+      return msgs.length === before;
+    };
+    let historyOldest = 0;
+    let reachedHistory = !sinceUnix;
+    if (sinceUnix > 0) {
+      let stalls = 0;
+      let loads = 0;
+      while (stalls < 4 && loads < 40) {
+        historyOldest = oldestOf(msgs);
+        if (historyOldest && historyOldest <= sinceUnix) break;
+        loads += 1;
+        const stalled = await pullEarlier();
+        stalls = stalled ? stalls + 1 : 0;
+      }
+      historyOldest = oldestOf(msgs);
+      reachedHistory = !!(historyOldest && historyOldest <= sinceUnix);
+      msgs = msgs.filter((m) => (m.t || 0) >= sinceUnix);
+    } else if (limit > 0) {
       let stalls = 0;
       while (msgs.length < limit && stalls < 3) {
-        const before = msgs.length;
-        const loaded = await window
-          .require('WAWebChatLoadMessages')
-          .loadEarlierMsgs({ chat });
-        if (loaded && loaded.length) {
-          msgs = [...loaded.filter(keep), ...msgs];
-        }
-        msgs = chat.msgs ? chat.msgs.getModelsArray().filter(keep) : msgs;
-        if (msgs.length === before) stalls += 1;
-        else stalls = 0;
+        const stalled = await pullEarlier();
+        stalls = stalled ? stalls + 1 : 0;
       }
       if (msgs.length > limit) {
         msgs.sort((a, b) => ((a.t || 0) > (b.t || 0) ? 1 : -1));
@@ -274,21 +334,75 @@ async function listWorkoutImages() {
       }
       return value.user ? String(value.user) : '';
     };
+    const digits = (value) => String(value || '').replace(/\D/g, '');
+    const textOf = (value) => {
+      if (!value) return '';
+      if (typeof value === 'string') return value;
+      if (value._serialized) return String(value._serialized);
+      if (value.user) return String(value.user);
+      try {
+        const text = typeof value.toString === 'function' ? value.toString() : '';
+        if (text && text !== '[object Object]') return text;
+      } catch (err) { /* ignore */ }
+      return '';
+    };
+    const resolvePhone = (raw) => {
+      if (!raw) return '';
+      const lidDigits = digits(String(raw).split('@')[0]);
+      const asPhone = (value, rejectLid) => {
+        const phone = digits(textOf(value));
+        if (phone.length < 10 || phone.length > 15) return '';
+        if (rejectLid && phone === lidDigits) return '';
+        return phone;
+      };
+      try {
+        const factory = window.require('WAWebWidFactory');
+        const jidText = String(raw).includes('@') ? String(raw) : `${raw}@lid`;
+        const id = factory.createWid(jidText);
+        const isLid = typeof id.isLid === 'function' ? id.isLid() : jidText.endsWith('@lid');
+        if (!isLid) {
+          const phone = asPhone(id.user || raw, false);
+          if (phone) return phone;
+        } else {
+          const { toPn } = window.require('WAWebLidMigrationUtils');
+          const phone = asPhone(toPn(id), true);
+          if (phone) return phone;
+        }
+      } catch (err) { /* try the contact record */ }
+      try {
+        const store = window.require('WAWebCollections').Contact;
+        const contact = store.get(raw) || store.get(String(raw).includes('@') ? raw : `${raw}@lid`);
+        const phone = asPhone(contact && contact.phoneNumber, true);
+        if (phone) return phone;
+      } catch (err) { /* unresolved */ }
+      return '';
+    };
+    const sameNumber = (a, b) => {
+      const left = digits(a);
+      const right = digits(b);
+      return left.length >= 10 && right.length >= 10 && left.slice(-10) === right.slice(-10);
+    };
+
     const counts = {};
     for (const m of msgs) counts[m.type || 'unknown'] = (counts[m.type || 'unknown'] || 0) + 1;
-    const images = msgs
+    let images = msgs
       .filter((m) => {
         const type = m.type || '';
         const mime = m.mimetype || '';
         return type === 'image' || type === 'sticker' || mime.startsWith('image/') || !!m.isMedia;
       })
-      .map((m) => ({
-        id: wid(m.id),
-        t: m.t || 0,
-        author: wid(m.author) || wid(m.from),
-        mimetype: m.mimetype || 'image/jpeg',
-      }))
+      .map((m) => {
+        const author = wid(m.author) || wid(m.from);
+        return {
+          id: wid(m.id),
+          t: m.t || 0,
+          author,
+          phone: resolvePhone(author),
+          mimetype: m.mimetype || 'image/jpeg',
+        };
+      })
       .filter((m) => m.id);
+    if (phoneFilter) images = images.filter((m) => sameNumber(m.phone, phoneFilter));
 
     const sample = msgs.find((m) => m.type === 'image');
     let sampleId = null;
@@ -299,8 +413,16 @@ async function listWorkoutImages() {
         keys: sample.id && typeof sample.id === 'object' ? Object.keys(sample.id).slice(0, 12) : [],
       };
     }
-    return { found: true, messageCount: msgs.length, types: counts, images, sampleId };
-  }, GROUP_NAME, INITIAL_LIMIT);
+    return {
+      found: true,
+      messageCount: msgs.length,
+      types: counts,
+      images,
+      sampleId,
+      oldest: historyOldest || oldestOf(msgs),
+      reached: reachedHistory,
+    };
+  }, GROUP_NAME, limit, sinceUnix, phoneFilter);
 }
 
 async function downloadImage(msgId) {
@@ -381,20 +503,55 @@ async function downloadImage(msgId) {
   }, msgId);
 }
 
+async function usernameForPhone(phone) {
+  const db = getPool();
+  const [rows] = await db.execute(
+    `SELECT username FROM rowing_users
+     WHERE CHAR_LENGTH(REGEXP_REPLACE(whatsapp_phone, '[^0-9]', '')) >= 10
+       AND RIGHT(REGEXP_REPLACE(whatsapp_phone, '[^0-9]', ''), 10) = RIGHT(?, 10)
+     LIMIT 1`,
+    [phoneDigits(phone)]
+  );
+  return rows.length ? rows[0].username : null;
+}
+
 async function saveDownloadedImage(image, media) {
-  const senderPhone = String(image.author || '')
-    .replace(/@c\.us$/, '')
-    .replace(/@g\.us$/, '')
-    .replace(/@lid$/, '');
+  const senderPhone = phoneDigits(image.phone);
   const msgId = image.id;
-  const safeId = msgId.replace(/[^a-zA-Z0-9_-]/g, '_');
   const db = getPool();
   const [existing] = await db.execute(
-    'SELECT id FROM pending_whatsapp_scans WHERE wa_message_id = ?',
+    `SELECT id, sender_phone, status, detected_split_seconds, matched_username
+     FROM pending_whatsapp_scans WHERE wa_message_id = ?`,
     [msgId]
   );
-  if (existing.length > 0) return existing[0].id;
+  if (existing.length > 0) {
+    const row = existing[0];
+    const phoneChanged = senderPhone && !samePhone(row.sender_phone, senderPhone);
+    const needsLink = senderPhone && !row.matched_username;
+    if (phoneChanged || needsLink) {
+      const username = await usernameForPhone(senderPhone);
+      let status = row.status;
+      const matched = row.matched_username || username;
+      if (username && row.detected_split_seconds && (status === 'no_user' || status === 'pending')) {
+        status = 'matched';
+      }
+      await db.execute(
+        `UPDATE pending_whatsapp_scans
+         SET sender_phone = ?, matched_username = ?, status = ?
+         WHERE id = ?`,
+        [senderPhone, matched, status, row.id]
+      );
+      log('INFO', `Updated scan #${row.id} sender to ${senderPhone}`);
+      return { action: 'updated', id: row.id };
+    }
+    return { action: 'exists', id: row.id };
+  }
 
+  if (!media || !media.data) return { action: 'skipped' };
+  if (!senderPhone) {
+    log('WARN', `No phone number for ${msgId}; image kept without a matchable sender`);
+  }
+  const safeId = msgId.replace(/[^a-zA-Z0-9_-]/g, '_');
   const ext = (media.mimetype || 'image/jpeg').split('/')[1].split(';')[0] || 'jpg';
   const filename = `${safeId}.${ext}`;
   const filepath = path.join(MEDIA_DIR, filename);
@@ -404,16 +561,32 @@ async function saveDownloadedImage(image, media) {
     .toISOString()
     .slice(0, 19)
     .replace('T', ' ');
+  const matched = senderPhone ? await usernameForPhone(senderPhone) : null;
   const [result] = await db.execute(
     `INSERT INTO pending_whatsapp_scans
-       (image_path, sender_phone, received_at, wa_message_id)
-     VALUES (?, ?, ?, ?)`,
-    [filepath, senderPhone, receivedAt, msgId]
+       (image_path, sender_phone, received_at, wa_message_id, matched_username)
+     VALUES (?, ?, ?, ?, ?)`,
+    [filepath, senderPhone || '', receivedAt, msgId, matched]
   );
   const scanId = result.insertId;
-  log('INFO', `Saved image from ${senderPhone} → ${filename} (scan #${scanId})`);
+  log('INFO', `Saved image from ${senderPhone || 'unknown'} → ${filename} (scan #${scanId})`);
   if (scanId) triggerOcr(scanId);
-  return scanId;
+  return { action: 'saved', id: scanId };
+}
+
+async function saveOneImage(image) {
+  const db = getPool();
+  const [existing] = await db.execute(
+    'SELECT id FROM pending_whatsapp_scans WHERE wa_message_id = ?',
+    [image.id]
+  );
+  if (existing.length) return saveDownloadedImage(image, null);
+  const media = await downloadImage(image.id);
+  if (!media || !media.data) {
+    log('WARN', `No media for ${image.id}:`, JSON.stringify(media));
+    return { action: 'skipped' };
+  }
+  return saveDownloadedImage(image, media);
 }
 
 async function scrapeRecent() {
@@ -429,23 +602,108 @@ async function scrapeRecent() {
     `Found ${summary.messageCount} messages, ${summary.images.length} images, types ${JSON.stringify(summary.types || {})}, sample ${JSON.stringify(summary.sampleId || null)}`
   );
   let saved = 0;
+  let updated = 0;
   let skipped = 0;
   for (const image of summary.images) {
     try {
-      const media = await downloadImage(image.id);
-      if (!media || !media.data) {
-        log('WARN', `No media for ${image.id}:`, JSON.stringify(media));
-        skipped++;
-        continue;
-      }
-      await saveDownloadedImage(image, media);
-      saved++;
+      const result = await saveOneImage(image);
+      if (result.action === 'saved') saved++;
+      else if (result.action === 'updated') updated++;
+      else if (result.action === 'skipped') skipped++;
     } catch (err) {
       log('WARN', `Could not save message ${image.id}:`, err && err.stack ? err.stack : String(err));
       skipped++;
     }
   }
-  log('INFO', `Back-fill complete — ${saved} saved, ${skipped} skipped`);
+  log('INFO', `Back-fill complete — ${saved} saved, ${updated} phone numbers corrected, ${skipped} skipped`);
+}
+
+async function ensurePrivateScanTable() {
+  const db = getPool();
+  await db.execute(
+    `CREATE TABLE IF NOT EXISTS private_scan_requests (
+       id INT AUTO_INCREMENT PRIMARY KEY,
+       username VARCHAR(255) NOT NULL,
+       phone VARCHAR(30) NOT NULL,
+       weeks INT NOT NULL,
+       status VARCHAR(20) NOT NULL DEFAULT 'queued',
+       saved_count INT NOT NULL DEFAULT 0,
+       note VARCHAR(500) NULL,
+       created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+       finished_at DATETIME NULL
+     )`
+  );
+}
+
+async function finishPrivateScan(id, status, saved, note) {
+  const db = getPool();
+  await db.execute(
+    `UPDATE private_scan_requests
+     SET status = ?, saved_count = ?, note = ?, finished_at = NOW()
+     WHERE id = ?`,
+    [status, saved, String(note || '').slice(0, 500), id]
+  );
+}
+
+async function runPrivateScan(job) {
+  const weeks = Math.max(1, Math.min(12, Number(job.weeks) || 1));
+  const sinceUnix = Math.floor(Date.now() / 1000) - weeks * 7 * 24 * 60 * 60;
+  log('INFO', `Private scan #${job.id} for ${job.phone}, last ${weeks} week(s)`);
+  try {
+    const summary = await listWorkoutImages({ limit: 0, sinceUnix, phone: job.phone });
+    if (!summary.found) {
+      await finishPrivateScan(job.id, 'error', 0, `Group "${GROUP_NAME}" was not found`);
+      return;
+    }
+    let saved = 0;
+    let linked = 0;
+    for (const image of summary.images) {
+      const result = await saveOneImage(image);
+      if (result.action === 'saved') saved++;
+      else if (result.action === 'updated' || result.action === 'exists') linked++;
+    }
+    const oldest = summary.oldest
+      ? new Date(summary.oldest * 1000).toISOString().slice(0, 10)
+      : '';
+    const reach = summary.reached
+      ? ''
+      : ` History on the linked phone only went back to ${oldest || 'an unknown date'}.`;
+    const note = `Saved ${saved} new image(s) and linked ${linked} already stored.${reach}`;
+    await finishPrivateScan(job.id, 'done', saved, note);
+    log('INFO', `Private scan #${job.id} done: ${note}`);
+  } catch (err) {
+    const message = String((err && err.message) || err).slice(0, 500);
+    await finishPrivateScan(job.id, 'error', 0, message);
+    log('ERROR', `Private scan #${job.id} failed:`, message);
+  }
+}
+
+let _privateBusy = false;
+
+async function pollPrivateScans() {
+  if (_privateBusy || !client.pupPage) return;
+  _privateBusy = true;
+  try {
+    await ensurePrivateScanTable();
+    const db = getPool();
+    const [rows] = await db.execute(
+      `SELECT id, username, phone, weeks
+       FROM private_scan_requests
+       WHERE status = 'queued'
+       ORDER BY id
+       LIMIT 1`
+    );
+    if (!rows.length) return;
+    const job = rows[0];
+    const [claim] = await db.execute(
+      `UPDATE private_scan_requests SET status = 'running' WHERE id = ? AND status = 'queued'`,
+      [job.id]
+    );
+    if (!claim.affectedRows) return;
+    await runPrivateScan(job);
+  } finally {
+    _privateBusy = false;
+  }
 }
 
 // ── Start ───────────────────────────────────────────────────────────────────

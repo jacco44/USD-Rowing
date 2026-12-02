@@ -20,12 +20,16 @@
       <a href="{{ url_for('goals_list') }}">Goals</a>
       <a href="{{ url_for('workout_new') }}">Log workout</a>
       <a href="{{ url_for('workouts_list') }}">History</a>
+      <a href="{{ url_for('leaderboard') }}">Leaderboard</a>
+      <a href="{{ url_for('standings') }}">Standings</a>
+      <a href="{{ url_for('my_rowing') }}">My rowing</a>
       <a href="{{ url_for('my_scans_list') }}">WA Scans</a>
       {% if has_coxswain_access %}
       <a href="{{ url_for('coxswain_workspace') }}" style="color:#38bdf8;border-color:rgba(56,189,248,0.35);background:rgba(56,189,248,0.1)">Team</a>
       {% endif %}
-      <a href="{{ url_for('profile') }}" class="nav-muted">Profile</a>
+      <a href="{{ url_for('profile') }}" class="nav-muted">Settings</a>
       {% if is_admin %}
+      <a href="{{ url_for('admin_competition') }}" style="color:#f59e0b;border-color:rgba(245,158,11,0.35);background:rgba(245,158,11,0.1)">Competition</a>
       <a href="{{ url_for('admin_scans') }}" style="color:#f59e0b;border-color:rgba(245,158,11,0.35);background:rgba(245,158,11,0.1)">WA Scans</a>
       {% endif %}
       <a href="{{ url_for('logout') }}" class="nav-muted">Log out</a>
@@ -60,6 +64,9 @@
         </div>
       {% endif %}
     {% endwith %}
+    {% if roster_claim_pending %}
+    <p class="comp-banner comp-before">Your roster claim is waiting for admin approval. You can look around, but new sessions stay locked until it is accepted.</p>
+    {% endif %}
     {% block content %}{% endblock %}
   </main>
   <script src="{{ url_for('static', filename='js/tracker.js') }}" defer></script>

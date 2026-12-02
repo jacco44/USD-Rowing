@@ -1,0 +1,224 @@
+{% extends "layout_app.html" %}
+{% block title %}{{ roster.full_name }} · USD Men's Rowing{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">{{ roster.full_name }}{% if roster.roster_number %} · #{{ roster.roster_number }}{% endif %}</h1>
+  <p class="page-sub">Team {{ roster.team_number }}{% if roster.is_coxswain %} · coxswain{% endif %}. Individual tracking does not stop when the break window closes.</p>
+</div>
+
+{% if board %}
+<p class="comp-banner comp-{{ board.phase }}">{{ board.label }}</p>
+{% endif %}
+<nav class="scope-toggle" aria-label="Which sessions to include">
+  <a href="{{ url_for(request.endpoint, roster_id=roster.id, scope='window') if request.endpoint == 'rower_detail' else url_for('my_rowing', scope='window') }}" class="{% if scope == 'window' %}is-on{% endif %}">Break window only</a>
+  <a href="{{ url_for(request.endpoint, roster_id=roster.id, scope='all') if request.endpoint == 'rower_detail' else url_for('my_rowing', scope='all') }}" class="{% if scope == 'all' %}is-on{% endif %}">All time</a>
+</nav>
+<p class="page-sub">
+  {% if scope == 'window' %}
+  This is the window-scoped view that feeds team standings. The session date is what counts, not the time you submitted it.
+  {% else %}
+  All-time view. It keeps moving after the window closes. Personal goals below ignore this toggle.
+  {% endif %}
+</p>
+
+<section class="stat-grid" aria-label="Summary">
+  <article class="stat-card glass">
+    <span class="stat-label">Meters</span>
+    <span class="stat-value">{{ "{:,}".format(detail.meters|round|int) }}</span>
+    <span class="stat-hint">RowErg only</span>
+  </article>
+  <article class="stat-card glass">
+    <span class="stat-label">Workouts</span>
+    <span class="stat-value">{{ detail.workouts }}</span>
+    <span class="stat-hint">Counted sessions</span>
+  </article>
+  <article class="stat-card glass">
+    <span class="stat-label">Progress</span>
+    <span class="stat-value">{% if detail.progress.enough %}{{ "%.1f"|format(detail.progress.score) }}{% else %}—{% endif %}</span>
+    <span class="stat-hint">
+      {% if detail.progress.enough %}
+      Pace {{ "%.0f"|format(detail.progress.pace) }} · consistency {{ "%.0f"|format(detail.progress.consistency) }}
+      {% else %}
+      Needs a baseline and a later session
+      {% endif %}
+    </span>
+  </article>
+</section>
+
+{% if detail.progress.soft_baselines %}
+<p class="panel glass comp-flag">
+  Baseline looks soft versus this rower's 2k on {{ detail.progress.soft_baselines|join(', ') }}.
+  The score is unchanged. An admin can enter a coach baseline to replace the self-logged one.
+</p>
+{% endif %}
+
+{% for chart in charts %}
+<section class="panel glass" style="padding:1rem 1.25rem;margin-bottom:1rem;">
+  <h2 class="section-title" style="margin-top:0">{{ chart.name }}</h2>
+  {% set ns = namespace(row=None) %}
+  {% for row in detail.progress.types %}
+    {% if row.workout_type == chart.key %}{% set ns.row = row %}{% endif %}
+  {% endfor %}
+  {% set type_row = ns.row %}
+  <p class="page-sub">
+    Baseline
+    {% if type_row and type_row.baseline %}{{ format_split(type_row.baseline) }} ({{ type_row.baseline_source }}){% else %}not set{% endif %}
+    · recent
+    {% if type_row and type_row.recent %}{{ format_split(type_row.recent) }}{% else %}—{% endif %}
+  </p>
+  {% if chart.line %}
+  <svg class="split-chart" viewBox="0 0 {{ chart.line.width }} {{ chart.line.height }}" role="img" aria-label="Split trend for {{ chart.name }}. Faster is higher.">
+    <polyline fill="none" stroke="#38bdf8" stroke-width="2" points="{{ chart.line.points }}"></polyline>
+  </svg>
+  <p class="mini-label">Faster splits sit higher on the line.</p>
+  {% endif %}
+  {% if chart.points %}
+  <table class="data-table">
+    <thead><tr><th>Date</th><th>Avg split</th><th>Meters</th></tr></thead>
+    <tbody>
+      {% for point in chart.points %}
+      <tr>
+        <td>{{ point.date }}</td>
+        <td>{{ format_split(point.split) }}</td>
+        <td>{{ "{:,}".format(point.meters|round|int) }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="empty-hint">No counted sessions for this workout in this view.</p>
+  {% endif %}
+</section>
+{% endfor %}
+
+<section class="panel glass" style="padding:1rem 1.25rem;margin-bottom:1rem;">
+  <h2 class="section-title" style="margin-top:0">Personal bests</h2>
+  {% if detail.bests %}
+  <table class="data-table">
+    <thead>
+      <tr><th>Workout</th><th>Fastest split</th><th>Date</th><th>Most meters</th><th>Date</th></tr>
+    </thead>
+    <tbody>
+      {% for best in detail.bests %}
+      <tr>
+        <td>{{ best.workout_type }}</td>
+        <td>{% if best.best_split %}{{ format_split(best.best_split) }}{% else %}—{% endif %}</td>
+        <td>{{ best.best_split_date or '—' }}</td>
+        <td>{% if best.most_meters is not none %}{{ "{:,}".format(best.most_meters|round|int) }}{% else %}—{% endif %}</td>
+        <td>{{ best.most_meters_date or '—' }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="empty-hint">No counted sessions in this view.</p>
+  {% endif %}
+</section>
+
+<section class="panel glass" style="padding:1rem 1.25rem;margin-bottom:1rem;">
+  <h2 class="section-title" style="margin-top:0">Weekly meters</h2>
+  {% if detail.weekly %}
+  <table class="data-table">
+    <thead><tr><th>Week of</th><th>Meters</th></tr></thead>
+    <tbody>
+      {% for week in detail.weekly %}
+      <tr>
+        <td>{{ week.week_start }}</td>
+        <td>{{ "{:,}".format(week.meters|round|int) }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="empty-hint">No counted meters in this view.</p>
+  {% endif %}
+</section>
+
+{% if detail.excluded %}
+<section class="panel glass" style="padding:1rem 1.25rem;margin-bottom:1rem;">
+  <h2 class="section-title" style="margin-top:0">Stored, not counted</h2>
+  <p class="page-sub">These stay in the log. They are excluded from meters, progress, bests, and goals.</p>
+  <ul>
+    {% for row in detail.excluded %}
+    <li>{{ row.date }} · {{ "{:,}".format(row.meters|round|int) }} m · {{ row.reason }}</li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+<section class="panel glass" style="padding:1rem 1.25rem;">
+  <h2 class="section-title" style="margin-top:0">Personal goals</h2>
+  <p class="page-sub">Private to this rower and the admin. Tracked all season. They do not affect the team score or the break window.</p>
+  {% if goals %}
+  <ul class="goal-list">
+    {% for snap in goals %}
+    {% set goal = snap.goal %}
+    <li>
+      <strong>{{ goal.title or goal.goal_kind }}</strong>
+      {% if goal.goal_kind == 'weekly_meters' %}
+      — {{ "{:,}".format(goal.target_value|round|int) }} m / week. {{ snap.detail }}.
+      {% elif goal.goal_kind == 'workouts_per_week' %}
+      — {{ goal.target_value|round|int }} workouts / week. {{ snap.detail }}.
+      {% elif goal.goal_kind == 'target_split' %}
+      — {{ goal.workout_key }} at {{ format_split(goal.target_value) }}. {{ snap.detail }}.
+      {% endif %}
+      {% if snap.met %}<span class="comp-pill">on track</span>{% endif %}
+      {% if viewer_is_self or is_admin %}
+      <form method="post" action="{{ url_for('my_season_goal_delete', goal_id=goal.id) }}" style="display:inline">
+        <button type="submit" class="btn-sm">Remove</button>
+      </form>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="empty-hint">No personal goals yet.</p>
+  {% endif %}
+
+  {% if viewer_is_self %}
+  <form method="post" action="{{ url_for('my_season_goal_add') }}" class="form-panel" style="margin-top:1rem">
+    <label class="field">
+      <span class="field-label">Title (optional)</span>
+      <input type="text" name="title" maxlength="255">
+    </label>
+    <label class="field">
+      <span class="field-label">Type</span>
+      <select name="goal_kind" id="goal-kind">
+        <option value="weekly_meters">Weekly meters</option>
+        <option value="workouts_per_week">Workouts per week</option>
+        <option value="target_split">Target split</option>
+      </select>
+    </label>
+    <label class="field" id="goal-number">
+      <span class="field-label">Target</span>
+      <input type="number" name="target_value" min="1" step="1">
+    </label>
+    <label class="field" id="goal-split" hidden>
+      <span class="field-label">Workout</span>
+      <select name="workout_key">
+        {% for workout in workouts %}
+        <option value="{{ workout.key }}">{{ workout.name }}</option>
+        {% endfor %}
+      </select>
+      <span class="field-label">Target split /500m</span>
+      <input type="text" name="target_split" placeholder="1:55.0">
+    </label>
+    <button type="submit" class="btn-primary">Save goal</button>
+  </form>
+  <script>
+    (function () {
+      var kind = document.getElementById("goal-kind");
+      var numberField = document.getElementById("goal-number");
+      var splitField = document.getElementById("goal-split");
+      function sync() {
+        var split = kind && kind.value === "target_split";
+        if (numberField) numberField.hidden = split;
+        if (splitField) splitField.hidden = !split;
+      }
+      if (kind) kind.addEventListener("change", sync);
+      sync();
+    })();
+  </script>
+  {% endif %}
+</section>
+{% endblock %}

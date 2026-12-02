@@ -1,0 +1,81 @@
+{
+  "timezone": "America/Los_Angeles",
+  "window": {
+    "start": null,
+    "end": null,
+    "log_deadline": null
+  },
+  "scoring": {
+    "mileage_points": 50,
+    "progress_points": 20,
+    "challenge_points": 30,
+    "improvement_cap": 0.15,
+    "recent_sessions": 3,
+    "baseline_session_count": 2,
+    "pace_weight": 0.7,
+    "consistency_weight": 0.3,
+    "baseline_flag_seconds_slower_than_2k_split": 40
+  },
+  "workouts": [
+    {
+      "key": "4x10",
+      "name": "4x10 min",
+      "staple": true,
+      "intervals": 4
+    }
+  ],
+  "roster": [
+    {"full_name": "Zachary Peiper", "team": 1, "is_coxswain": false},
+    {"full_name": "Owen Park", "team": 1, "is_coxswain": false},
+    {"full_name": "Matvey Gorshkov Paleev", "team": 1, "is_coxswain": false},
+    {"full_name": "Bradyn Brogan", "team": 1, "is_coxswain": false},
+    {"full_name": "Tommy Vidon", "team": 1, "is_coxswain": false},
+    {"full_name": "Adriano Casamento", "team": 1, "is_coxswain": false},
+    {"full_name": "Jonah McDonnell", "team": 1, "is_coxswain": true},
+    {"full_name": "Noah Wasserman", "team": 1, "is_coxswain": false},
+
+    {"full_name": "Jack Conley", "team": 2, "is_coxswain": false},
+    {"full_name": "Elliot Caron", "team": 2, "is_coxswain": false},
+    {"full_name": "Aiden Domingo", "team": 2, "is_coxswain": false},
+    {"full_name": "Lucas Acosta", "team": 2, "is_coxswain": false},
+    {"full_name": "George Beckwith-Smith", "team": 2, "is_coxswain": false},
+    {"full_name": "James Barber", "team": 2, "is_coxswain": false},
+    {"full_name": "Kai Sales", "team": 2, "is_coxswain": false},
+    {"full_name": "Scarlett McGlashan", "team": 2, "is_coxswain": true},
+
+    {"full_name": "Anthony Bertucci", "team": 3, "is_coxswain": false},
+    {"full_name": "Austin Baber", "team": 3, "is_coxswain": false},
+    {"full_name": "Warren Roach", "team": 3, "is_coxswain": false},
+    {"full_name": "Cooper Liu", "team": 3, "is_coxswain": false},
+    {"full_name": "Colin Mulkerrins", "team": 3, "is_coxswain": false},
+    {"full_name": "Nick Lee", "team": 3, "is_coxswain": true},
+    {"full_name": "Nick Mackool", "team": 3, "is_coxswain": false},
+    {"full_name": "Sam Kaempf", "team": 3, "is_coxswain": false},
+
+    {"full_name": "Jack Roach", "team": 4, "is_coxswain": false},
+    {"full_name": "Jet Himmelberg", "team": 4, "is_coxswain": false},
+    {"full_name": "Henry DeLuca", "team": 4, "is_coxswain": false},
+    {"full_name": "Charlie Vedder", "team": 4, "is_coxswain": false},
+    {"full_name": "Rowan Haney", "team": 4, "is_coxswain": false},
+    {"full_name": "Brendan Schuck", "team": 4, "is_coxswain": false},
+    {"full_name": "Peter DiBella", "team": 4, "is_coxswain": true},
+    {"full_name": "Quinn Fallon", "team": 4, "is_coxswain": false},
+
+    {"full_name": "Gable Krich", "team": 5, "is_coxswain": false},
+    {"full_name": "Jadyn Conover", "team": 5, "is_coxswain": false},
+    {"full_name": "Joe Tortella", "team": 5, "is_coxswain": false},
+    {"full_name": "Cooper Cross", "team": 5, "is_coxswain": false},
+    {"full_name": "Noa Geoffrion", "team": 5, "is_coxswain": false},
+    {"full_name": "Luke Ellersick", "team": 5, "is_coxswain": false},
+    {"full_name": "Hayden Torrey", "team": 5, "is_coxswain": false},
+    {"full_name": "Matthew Krakowiak", "team": 5, "is_coxswain": false},
+
+    {"full_name": "Billy Cronje", "team": 6, "is_coxswain": false},
+    {"full_name": "Henry Michaud", "team": 6, "is_coxswain": false},
+    {"full_name": "Roman Chenaur", "team": 6, "is_coxswain": false},
+    {"full_name": "Dawson Hein", "team": 6, "is_coxswain": false},
+    {"full_name": "Diego Sanchez", "team": 6, "is_coxswain": false},
+    {"full_name": "Shayna Blumenfeld", "team": 6, "is_coxswain": true},
+    {"full_name": "Zak Worraker", "team": 6, "is_coxswain": false}
+  ]
+}

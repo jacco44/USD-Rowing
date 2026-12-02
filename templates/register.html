@@ -38,6 +38,19 @@
       </div>
 
       <fieldset class="register-profile">
+        <legend class="register-legend">Who you are</legend>
+        <p class="register-hint">Pick your name from the roster. Claimed names are hidden. An admin approves the claim before you can log.</p>
+        <div class="input-field">
+          <input type="search" id="roster-filter" placeholder=" " autocomplete="off">
+          <label for="roster-filter">Type to filter the roster</label>
+        </div>
+        <label class="register-hint" for="roster-select">Roster name</label>
+        <select name="roster_id" id="roster-select" required size="8" style="width:100%;margin-bottom:1rem;">
+          {% for person in roster_choices or [] %}
+          <option value="{{ person.id }}" data-cox="{{ 1 if person.is_coxswain else 0 }}">{{ person.full_name }}{% if person.roster_number %} · #{{ person.roster_number }}{% endif %}{% if person.is_coxswain %} · cox{% endif %}</option>
+          {% endfor %}
+        </select>
+
         <legend class="register-legend">Training profile</legend>
 
         <fieldset class="register-role" aria-label="Coxswain status">
@@ -129,9 +142,31 @@
       var twoK = document.getElementById('two_k');
       var sixK = document.getElementById('six_k');
 
+      var rosterSelect = document.getElementById("roster-select");
+      var rosterFilter = document.getElementById("roster-filter");
+      if (rosterFilter && rosterSelect) {
+        rosterFilter.addEventListener("input", function () {
+          var query = rosterFilter.value.toLowerCase().trim();
+          Array.prototype.forEach.call(rosterSelect.options, function (option) {
+            option.hidden = query && option.textContent.toLowerCase().indexOf(query) === -1;
+          });
+        });
+        rosterSelect.addEventListener("change", function () {
+          var selected = rosterSelect.options[rosterSelect.selectedIndex];
+          var cox = selected && selected.getAttribute("data-cox") === "1";
+          var radio = document.querySelector('input[name="is_coxswain"][value="' + (cox ? "1" : "0") + '"]');
+          if (radio) {
+            radio.checked = true;
+            syncErgFields();
+          }
+        });
+      }
+
       function syncErgFields() {
+        var selected = rosterSelect && rosterSelect.options[rosterSelect.selectedIndex];
+        var rosterCox = selected && selected.getAttribute("data-cox") === "1";
         var isCox = document.querySelector('input[name="is_coxswain"]:checked');
-        var hide = (isCox && isCox.value === '1') || (noErg && noErg.checked);
+        var hide = rosterCox || (isCox && isCox.value === '1') || (noErg && noErg.checked);
         if (block) block.style.display = hide ? 'none' : 'block';
         if (twoK) twoK.disabled = hide;
         if (sixK) sixK.disabled = hide;

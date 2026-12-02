@@ -1,0 +1,53 @@
+{% extends "layout_app.html" %}
+{% block title %}Claim your name · USD Men's Rowing{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">Roster claim</h1>
+  <p class="page-sub">Pick yourself from the team list. An admin approves the claim before it is active. Two accounts cannot hold the same name.</p>
+</div>
+
+{% if pending and pending.account_status and pending.account_status != 'approved' and pending.roster_id %}
+<p class="comp-banner comp-before">Waiting for admin approval. You can browse, but new sessions stay locked until the claim is accepted.</p>
+{% elif pending and (pending.account_status or 'approved') == 'approved' %}
+<p class="panel glass" style="padding:1rem 1.25rem;">
+  This account is not linked to a roster name yet, so its sessions are not on a team.
+  You can keep logging. Submitting a claim pauses logging until an admin approves it.
+  An admin can also link the account for you without that pause.
+</p>
+{% endif %}
+
+{% if roster_choices %}
+<form class="panel glass form-panel" method="post" action="{{ url_for('claim_roster') }}">
+  <label class="field">
+    <span class="field-label">Find your name</span>
+    <input type="search" id="roster-filter" placeholder="Type to filter" autocomplete="off">
+  </label>
+  <label class="field">
+    <span class="field-label">Roster</span>
+    <select name="roster_id" id="roster-select" required size="8">
+      {% for person in roster_choices %}
+      <option value="{{ person.id }}" data-cox="{{ person.is_coxswain }}">
+        {{ person.full_name }}{% if person.roster_number %} · #{{ person.roster_number }}{% endif %}{% if person.is_coxswain %} · cox{% endif %}
+      </option>
+      {% endfor %}
+    </select>
+  </label>
+  <button type="submit" class="btn-primary">Submit claim</button>
+</form>
+<script>
+  (function () {
+    var input = document.getElementById("roster-filter");
+    var select = document.getElementById("roster-select");
+    if (!input || !select) return;
+    input.addEventListener("input", function () {
+      var query = input.value.toLowerCase().trim();
+      Array.prototype.forEach.call(select.options, function (option) {
+        option.hidden = query && option.textContent.toLowerCase().indexOf(query) === -1;
+      });
+    });
+  })();
+</script>
+{% else %}
+<p class="empty-hint glass empty-panel">Every roster name is already claimed. Ask an admin if yours is wrong.</p>
+{% endif %}
+{% endblock %}

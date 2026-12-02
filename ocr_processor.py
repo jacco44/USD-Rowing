@@ -180,6 +180,17 @@ def normalize_phone(phone: str | None) -> str:
     return _normalize_phone(phone or "")
 
 
+def phones_match(left: str | None, right: str | None) -> bool:
+    """True when two numbers are the same, ignoring a leading country code."""
+    a = _normalize_phone(left or "")
+    b = _normalize_phone(right or "")
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    return len(a) >= 10 and len(b) >= 10 and a[-10:] == b[-10:]
+
+
 def scan_belongs_to_user(
     scan: dict[str, Any],
     username: str,
@@ -191,9 +202,7 @@ def scan_belongs_to_user(
         return True
     if workout_username == username:
         return True
-    user_phone = normalize_phone(whatsapp_phone)
-    sender = normalize_phone(scan.get("sender_phone"))
-    return bool(user_phone and sender and user_phone == sender)
+    return phones_match(whatsapp_phone, scan.get("sender_phone"))
 
 
 def _prepare_workout_values(
@@ -438,8 +447,13 @@ def process_scan(scan_id: int) -> dict[str, Any]:
         cur.execute(
             "SELECT username FROM rowing_users "
             "WHERE REGEXP_REPLACE(whatsapp_phone, '[^0-9]', '') = %s "
+            "   OR ("
+            "        CHAR_LENGTH(%s) >= 10 "
+            "        AND CHAR_LENGTH(REGEXP_REPLACE(whatsapp_phone, '[^0-9]', '')) >= 10 "
+            "        AND RIGHT(REGEXP_REPLACE(whatsapp_phone, '[^0-9]', ''), 10) = RIGHT(%s, 10)"
+            "   ) "
             "LIMIT 1",
-            (sender_norm,),
+            (sender_norm, sender_norm, sender_norm),
         )
         user_row = cur.fetchone()
         matched_username = user_row["username"] if user_row else None

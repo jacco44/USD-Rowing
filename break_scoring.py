@@ -1,0 +1,681 @@
+"""Winter-break scoring.
+
+Pure functions only: no database and no Flask. Team standings use sessions
+inside the break window. Individual totals can use the same sessions with
+no date cutoff. SkiErg, BikeErg, and rejected rows never count.
+
+Mileage points use per-member average meters, not the raw team total, so a
+7-person team is not behind an 8-person team just for having fewer people.
+A coxswain with no counted meters is left out of that average. A rower with
+zero meters stays in it.
+
+Progress, per workout type
+--------------------------
+baseline
+    Coach-entered split if one is stored. Otherwise the average of the first
+    ``baseline_session_count`` accepted RowErg sessions of that type dated
+    before the window (the all-time view uses the first sessions overall).
+recent
+    Average split of the last ``recent_sessions`` accepted RowErg sessions of
+    that type in the scope. Baseline sessions are not reused as the recent set.
+improvement
+    ``(baseline - recent) / baseline``. Positive means faster. Clamped to
+    ±``improvement_cap`` and mapped to 0–100, with 0% change scoring 50.
+consistency
+    Share of recommended workout types with at least one counted session in
+    the scope, mapped to 0–100.
+rower score
+    ``pace_weight * pace + consistency_weight * consistency`` when at least
+    one type has both a baseline and a recent session. Otherwise the rower
+    is left out of the team progress average.
+
+Sandbagging: pre-window pieces do not add team meters, so two slow early
+pieces can soften a self-logged baseline. The cap limits the payoff, a
+coach baseline overrides self-logged sessions, and a baseline much slower
+than the rower's 2k split is flagged. The flag does not change the score.
+Someone with no coach baseline and no 2k on file can still soften the
+baseline up to the cap.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+from typing import Mapping, Sequence
+
+
+@dataclass(frozen=True)
+class Member:
+    member_id: str
+    name: str
+    team_number: int
+    is_coxswain: bool = False
+    two_k_split_seconds: float | None = None
+    coach_baselines: Mapping[str, float] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Session:
+    rower_id: str
+    session_date: date
+    meters: float = 0
+    workout_type: str | None = None
+    avg_split_seconds: float | None = None
+    machine: str = "rower"
+    status: str = "accepted"
+    submitted_on: date | None = None
+    session_id: str | None = None
+    interval_splits: tuple[float, ...] = ()
+
+
+def normalize_machine(value: str | None) -> str:
+    v = (value or "rower").strip().lower().replace(" ", "").replace("_", "").replace("-", "")
+    if v in {"skierg", "ski"}:
+        return "skierg"
+    if v in {"bikeerg", "bike"}:
+        return "bikeerg"
+    return "rower"
+
+
+def machine_label(machine: str | None) -> str:
+    kind = normalize_machine(machine)
+    return {"rower": "RowErg", "skierg": "SkiErg", "bikeerg": "BikeErg"}[kind]
+
+
+def counts_as_erg(session: Session) -> bool:
+    """Accepted or flagged RowErg. Rejected and other machines do not count."""
+    if (session.status or "accepted").lower() == "rejected":
+        return False
+    return normalize_machine(session.machine) == "rower"
+
+
+def effective_split(session: Session) -> float | None:
+    """Mean of interval splits when the rower entered them, else the average split."""
+    splits = [float(s) for s in (session.interval_splits or ()) if s is not None]
+    if splits:
+        return sum(splits) / len(splits)
+    if session.avg_split_seconds is None:
+        return None
+    return float(session.avg_split_seconds)
+
+
+def in_window(session: Session, start: date | None, end: date | None) -> bool:
+    if start is None or end is None:
+        return False
+    return start <= session.session_date <= end
+
+
+def counts_for_team(
+    session: Session,
+    start: date | None,
+    end: date | None,
+    log_deadline: date | None = None,
+) -> bool:
+    """Team math: in-window RowErg that was logged by the deadline, if one is set."""
+    if not counts_as_erg(session):
+        return False
+    if not in_window(session, start, end):
+        return False
+    if log_deadline is not None and session.submitted_on is not None:
+        if session.submitted_on > log_deadline:
+            return False
+    return True
+
+
+def counts_for_individual(
+    session: Session,
+    scope: str,
+    start: date | None,
+    end: date | None,
+) -> bool:
+    """Individual math ignores the log deadline. Scope is 'window' or 'all'."""
+    if not counts_as_erg(session):
+        return False
+    if scope == "window":
+        return in_window(session, start, end)
+    return True
+
+
+def is_blocking_duplicate(existing: Sequence[Session], candidate: Session) -> bool:
+    """Same rower, date, workout type, and meters. Rejected rows do not block a re-log."""
+    cand_type = candidate.workout_type or ""
+    cand_meters = int(round(candidate.meters or 0))
+    for session in existing:
+        if (session.status or "").lower() == "rejected":
+            continue
+        if session.rower_id != candidate.rower_id:
+            continue
+        if session.session_date != candidate.session_date:
+            continue
+        if (session.workout_type or "") != cand_type:
+            continue
+        if int(round(session.meters or 0)) != cand_meters:
+            continue
+        if candidate.session_id is not None and session.session_id == candidate.session_id:
+            continue
+        return True
+    return False
+
+
+def competition_phase(today: date, start: date | None, end: date | None) -> str:
+    if start is None or end is None:
+        return "unset"
+    if today < start:
+        return "before"
+    if today > end:
+        return "after"
+    return "during"
+
+
+def window_label(today: date, start: date | None, end: date | None) -> str:
+    phase = competition_phase(today, start, end)
+    if phase == "unset":
+        return "Set the break window in Admin → Competition."
+    start_s = _fmt_date(start)
+    end_s = _fmt_date(end)
+    if phase == "before":
+        return f"Competition starts {start_s}."
+    if phase == "after":
+        return f"Final · counting sessions {start_s} to {end_s}."
+    return f"Counting sessions {start_s} to {end_s}."
+
+
+def default_individual_scope(phase: str) -> str:
+    return "window" if phase == "during" else "all"
+
+
+def improvement_fraction(baseline: float, recent: float) -> float:
+    if baseline <= 0:
+        return 0.0
+    return (baseline - recent) / baseline
+
+
+def improvement_score(baseline: float, recent: float, cap: float) -> float:
+    """Map capped percent-faster onto 0–100. No change scores 50."""
+    if cap <= 0:
+        return 50.0
+    clamped = max(-cap, min(cap, improvement_fraction(baseline, recent)))
+    return 50.0 + (clamped / cap) * 50.0
+
+
+def consistency_score(types_completed: int, types_recommended: int) -> float:
+    if types_recommended <= 0:
+        return 0.0
+    return 100.0 * types_completed / types_recommended
+
+
+def rower_progress_value(pace: float, consistency: float, pace_weight: float, consistency_weight: float) -> float:
+    return pace_weight * pace + consistency_weight * consistency
+
+
+def scaled_points(value: float, best: float, weight: float) -> float:
+    if best <= 0 or weight <= 0:
+        return 0.0
+    return weight * (value / best)
+
+
+def baseline_is_soft(
+    baseline_split: float | None,
+    two_k_split: float | None,
+    threshold_seconds: float,
+) -> bool:
+    if baseline_split is None or two_k_split is None:
+        return False
+    return (baseline_split - two_k_split) > threshold_seconds
+
+
+def _sort_key(session: Session) -> tuple:
+    return (session.session_date, session.session_id or "")
+
+
+def _baseline(
+    member: Member,
+    sessions: Sequence[Session],
+    workout_type: str,
+    *,
+    scope: str,
+    window_start: date | None,
+    baseline_count: int,
+) -> tuple[float | None, str | None, list[Session]]:
+    coach = member.coach_baselines.get(workout_type) if member.coach_baselines else None
+    if coach is not None and float(coach) > 0:
+        return float(coach), "coach", []
+
+    pool = [
+        s
+        for s in sessions
+        if s.rower_id == member.member_id
+        and s.workout_type == workout_type
+        and counts_as_erg(s)
+        and effective_split(s) is not None
+    ]
+    if scope == "window":
+        if window_start is None:
+            return None, None, []
+        pool = [s for s in pool if s.session_date < window_start]
+    pool.sort(key=_sort_key)
+    if len(pool) < baseline_count:
+        return None, None, []
+    used = pool[:baseline_count]
+    avg = sum(effective_split(s) or 0 for s in used) / len(used)
+    return avg, "sessions", used
+
+
+def _recent_split(
+    member: Member,
+    sessions: Sequence[Session],
+    workout_type: str,
+    *,
+    scope: str,
+    window_start: date | None,
+    window_end: date | None,
+    recent_n: int,
+    exclude_ids: set[str],
+) -> float | None:
+    pool = []
+    for session in sessions:
+        if session.rower_id != member.member_id or session.workout_type != workout_type:
+            continue
+        if not counts_as_erg(session) or effective_split(session) is None:
+            continue
+        if session.session_id and session.session_id in exclude_ids:
+            continue
+        if scope == "window" and not in_window(session, window_start, window_end):
+            continue
+        pool.append(session)
+    if not pool:
+        return None
+    pool.sort(key=_sort_key)
+    chosen = pool[-max(1, recent_n) :]
+    return sum(effective_split(s) or 0 for s in chosen) / len(chosen)
+
+
+def _types_completed(
+    member: Member,
+    sessions: Sequence[Session],
+    recommended: Sequence[str],
+    *,
+    scope: str,
+    window_start: date | None,
+    window_end: date | None,
+) -> int:
+    wanted = set(recommended)
+    found: set[str] = set()
+    for session in sessions:
+        if session.rower_id != member.member_id or session.workout_type not in wanted:
+            continue
+        if not counts_for_individual(session, scope, window_start, window_end):
+            continue
+        found.add(session.workout_type or "")
+    return len(found)
+
+
+def member_progress(
+    member: Member,
+    sessions: Sequence[Session],
+    *,
+    recommended: Sequence[str],
+    scope: str,
+    window_start: date | None,
+    window_end: date | None,
+    scoring: Mapping[str, float],
+) -> dict:
+    """Progress for one rower. ``score`` is None when there is no comparable pace data."""
+    cap = float(scoring.get("improvement_cap", 0.15))
+    recent_n = int(scoring.get("recent_sessions", 3))
+    baseline_count = int(scoring.get("baseline_session_count", 2))
+    pace_weight = float(scoring.get("pace_weight", 0.7))
+    consistency_weight = float(scoring.get("consistency_weight", 0.3))
+    flag_gap = float(scoring.get("baseline_flag_seconds_slower_than_2k_split", 40))
+
+    type_rows = []
+    pace_scores: list[float] = []
+    flags: list[str] = []
+    for workout_type in recommended:
+        baseline, source, used = _baseline(
+            member,
+            sessions,
+            workout_type,
+            scope=scope,
+            window_start=window_start,
+            baseline_count=baseline_count,
+        )
+        exclude = {s.session_id for s in used if s.session_id}
+        recent = None
+        score = None
+        if baseline is not None:
+            recent = _recent_split(
+                member,
+                sessions,
+                workout_type,
+                scope=scope,
+                window_start=window_start,
+                window_end=window_end,
+                recent_n=recent_n,
+                exclude_ids=exclude,
+            )
+            if recent is not None:
+                score = improvement_score(baseline, recent, cap)
+                pace_scores.append(score)
+            if source == "sessions" and baseline_is_soft(baseline, member.two_k_split_seconds, flag_gap):
+                flags.append(workout_type)
+        type_rows.append(
+            {
+                "workout_type": workout_type,
+                "baseline": baseline,
+                "baseline_source": source,
+                "recent": recent,
+                "pace_score": score,
+                "soft_baseline": workout_type in flags,
+            }
+        )
+
+    done = _types_completed(
+        member,
+        sessions,
+        recommended,
+        scope=scope,
+        window_start=window_start,
+        window_end=window_end,
+    )
+    consistency = consistency_score(done, len(list(recommended)))
+    pace = sum(pace_scores) / len(pace_scores) if pace_scores else None
+    score = None
+    if pace is not None:
+        score = rower_progress_value(pace, consistency, pace_weight, consistency_weight)
+    return {
+        "score": score,
+        "pace": pace,
+        "consistency": consistency,
+        "types_completed": done,
+        "types_recommended": len(list(recommended)),
+        "enough": score is not None,
+        "types": type_rows,
+        "soft_baselines": flags,
+    }
+
+
+def meters_for(
+    member: Member,
+    sessions: Sequence[Session],
+    *,
+    scope: str,
+    window_start: date | None,
+    window_end: date | None,
+    log_deadline: date | None,
+    for_team: bool,
+) -> float:
+    total = 0.0
+    for session in sessions:
+        if session.rower_id != member.member_id:
+            continue
+        if for_team:
+            ok = counts_for_team(session, window_start, window_end, log_deadline)
+        else:
+            ok = counts_for_individual(session, scope, window_start, window_end)
+        if ok:
+            total += float(session.meters or 0)
+    return total
+
+
+def workout_count_for(
+    member: Member,
+    sessions: Sequence[Session],
+    *,
+    scope: str,
+    window_start: date | None,
+    window_end: date | None,
+) -> int:
+    return sum(
+        1
+        for session in sessions
+        if session.rower_id == member.member_id
+        and counts_for_individual(session, scope, window_start, window_end)
+    )
+
+
+def _counts_in_meter_average(member: Member, meters: float) -> bool:
+    if member.is_coxswain and meters <= 0:
+        return False
+    return True
+
+
+def week_start(day: date) -> date:
+    return day - timedelta(days=day.weekday())
+
+
+def weekly_meters(
+    member: Member,
+    sessions: Sequence[Session],
+    *,
+    scope: str,
+    window_start: date | None,
+    window_end: date | None,
+) -> list[dict]:
+    buckets: dict[date, float] = {}
+    for session in sessions:
+        if session.rower_id != member.member_id:
+            continue
+        if not counts_for_individual(session, scope, window_start, window_end):
+            continue
+        start = week_start(session.session_date)
+        buckets[start] = buckets.get(start, 0.0) + float(session.meters or 0)
+    return [
+        {"week_start": day, "meters": buckets[day]}
+        for day in sorted(buckets)
+    ]
+
+
+def personal_bests(
+    member: Member,
+    sessions: Sequence[Session],
+    *,
+    scope: str,
+    window_start: date | None,
+    window_end: date | None,
+) -> list[dict]:
+    best_split: dict[str, Session] = {}
+    best_meters: dict[str, Session] = {}
+    for session in sessions:
+        if session.rower_id != member.member_id:
+            continue
+        if not counts_for_individual(session, scope, window_start, window_end):
+            continue
+        key = session.workout_type or "other"
+        split = effective_split(session)
+        if split is not None:
+            current = best_split.get(key)
+            if current is None or split < (effective_split(current) or 10**9):
+                best_split[key] = session
+        current_m = best_meters.get(key)
+        if current_m is None or float(session.meters or 0) > float(current_m.meters or 0):
+            best_meters[key] = session
+    keys = sorted(set(best_split) | set(best_meters))
+    rows = []
+    for key in keys:
+        split_session = best_split.get(key)
+        meter_session = best_meters.get(key)
+        rows.append(
+            {
+                "workout_type": key,
+                "best_split": effective_split(split_session) if split_session else None,
+                "best_split_date": split_session.session_date if split_session else None,
+                "most_meters": float(meter_session.meters or 0) if meter_session else None,
+                "most_meters_date": meter_session.session_date if meter_session else None,
+            }
+        )
+    return rows
+
+
+def series_for_type(
+    member: Member,
+    sessions: Sequence[Session],
+    workout_type: str,
+    *,
+    scope: str,
+    window_start: date | None,
+    window_end: date | None,
+) -> list[dict]:
+    rows = []
+    for session in sessions:
+        if session.rower_id != member.member_id or session.workout_type != workout_type:
+            continue
+        if not counts_for_individual(session, scope, window_start, window_end):
+            continue
+        split = effective_split(session)
+        if split is None:
+            continue
+        rows.append({"date": session.session_date, "split": split, "meters": float(session.meters or 0)})
+    rows.sort(key=lambda row: row["date"])
+    return rows
+
+
+def build_competition(
+    members: Sequence[Member],
+    sessions: Sequence[Session],
+    challenges: Mapping[int, float],
+    *,
+    window_start: date | None,
+    window_end: date | None,
+    log_deadline: date | None,
+    recommended: Sequence[str],
+    scoring: Mapping[str, float],
+    today: date,
+) -> dict:
+    """Team standings plus per-rower window and all-time figures."""
+    mileage_weight = float(scoring.get("mileage_points", 50))
+    progress_weight = float(scoring.get("progress_points", 20))
+    challenge_cap = float(scoring.get("challenge_points", 30))
+
+    individuals = []
+    meters_by_member: dict[str, float] = {}
+    progress_by_member: dict[str, dict] = {}
+    for member in members:
+        team_meters = meters_for(
+            member,
+            sessions,
+            scope="window",
+            window_start=window_start,
+            window_end=window_end,
+            log_deadline=log_deadline,
+            for_team=True,
+        )
+        meters_by_member[member.member_id] = team_meters
+        window_progress = member_progress(
+            member,
+            sessions,
+            recommended=recommended,
+            scope="window",
+            window_start=window_start,
+            window_end=window_end,
+            scoring=scoring,
+        )
+        all_progress = member_progress(
+            member,
+            sessions,
+            recommended=recommended,
+            scope="all",
+            window_start=window_start,
+            window_end=window_end,
+            scoring=scoring,
+        )
+        progress_by_member[member.member_id] = window_progress
+        individuals.append(
+            {
+                "member": member,
+                "team_meters": team_meters,
+                "window_meters": meters_for(
+                    member,
+                    sessions,
+                    scope="window",
+                    window_start=window_start,
+                    window_end=window_end,
+                    log_deadline=None,
+                    for_team=False,
+                ),
+                "all_time_meters": meters_for(
+                    member,
+                    sessions,
+                    scope="all",
+                    window_start=window_start,
+                    window_end=window_end,
+                    log_deadline=None,
+                    for_team=False,
+                ),
+                "window_workouts": workout_count_for(
+                    member, sessions, scope="window", window_start=window_start, window_end=window_end
+                ),
+                "all_time_workouts": workout_count_for(
+                    member, sessions, scope="all", window_start=window_start, window_end=window_end
+                ),
+                "window_progress": window_progress,
+                "all_time_progress": all_progress,
+                "in_meter_average": _counts_in_meter_average(member, team_meters),
+            }
+        )
+
+    team_numbers = sorted({m.team_number for m in members})
+    teams = []
+    for number in team_numbers:
+        group = [row for row in individuals if row["member"].team_number == number]
+        total = sum(row["team_meters"] for row in group)
+        counted = [row for row in group if row["in_meter_average"]]
+        average = total / len(counted) if counted else 0.0
+        qualified = [
+            row["window_progress"]["score"]
+            for row in group
+            if row["window_progress"]["enough"]
+        ]
+        progress_average = sum(qualified) / len(qualified) if qualified else None
+        raw_challenge = float(challenges.get(number, 0) or 0)
+        challenge = max(0.0, min(challenge_cap, raw_challenge))
+        teams.append(
+            {
+                "team_number": number,
+                "roster_size": len(group),
+                "counted_members": len(counted),
+                "total_meters": total,
+                "average_meters": average,
+                "progress_average": progress_average,
+                "progress_members": len(qualified),
+                "challenge_points": challenge,
+            }
+        )
+
+    best_average = max((team["average_meters"] for team in teams), default=0.0)
+    best_progress = max((team["progress_average"] or 0.0 for team in teams), default=0.0)
+    for team in teams:
+        team["mileage_points"] = scaled_points(team["average_meters"], best_average, mileage_weight)
+        team["progress_points"] = scaled_points(team["progress_average"] or 0.0, best_progress, progress_weight)
+        team["overall"] = team["mileage_points"] + team["progress_points"] + team["challenge_points"]
+
+    teams.sort(key=lambda team: (-team["overall"], -team["average_meters"], team["team_number"]))
+    phase = competition_phase(today, window_start, window_end)
+    return {
+        "phase": phase,
+        "label": window_label(today, window_start, window_end),
+        "teams": teams,
+        "individuals": individuals,
+        "best_average_meters": best_average,
+        "best_progress": best_progress,
+    }
+
+
+def excluded_reason(session: Session) -> str | None:
+    """Why a stored session is left out of meters, progress, and goals. None if it counts."""
+    if (session.status or "accepted").lower() == "rejected":
+        return "Rejected — not counted"
+    kind = normalize_machine(session.machine)
+    if kind == "skierg":
+        return "Not counted (SkiErg)"
+    if kind == "bikeerg":
+        return "Not counted (BikeErg)"
+    if (session.status or "accepted").lower() == "flagged":
+        return "Flagged — still counted until an admin rejects it"
+    return None
+
+
+def _fmt_date(value: date | None) -> str:
+    if value is None:
+        return ""
+    return f"{value.strftime('%b')} {value.day}"

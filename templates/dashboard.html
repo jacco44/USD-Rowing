@@ -6,6 +6,29 @@
   <p class="page-sub">Splits and volume tailored to where you are and where you're headed.</p>
 </div>
 
+{% if break_card %}
+<section class="panel glass" style="padding:1rem 1.25rem;margin-bottom:1.25rem;">
+  <h2 class="section-title" style="margin-top:0">Break mileage</h2>
+  <p class="comp-banner comp-{{ break_card.board.phase }}">{{ break_card.board.label }}</p>
+  <nav class="scope-toggle" aria-label="Which sessions to include">
+    <a href="{{ url_for('dashboard', scope='window') }}" class="{% if break_card.scope == 'window' %}is-on{% endif %}">Break window only</a>
+    <a href="{{ url_for('dashboard', scope='all') }}" class="{% if break_card.scope == 'all' %}is-on{% endif %}">All time</a>
+  </nav>
+  {% if break_card.linked and break_card.detail %}
+  <p>
+    {{ "{:,}".format(break_card.detail.meters|round|int) }} RowErg meters
+    · {{ break_card.detail.workouts }} workouts
+    · progress
+    {% if break_card.detail.progress.enough %}{{ "%.1f"|format(break_card.detail.progress.score) }}{% else %}not enough pace data yet{% endif %}
+  </p>
+  <p><a href="{{ url_for('my_rowing', scope=break_card.scope) }}">Open your rower page</a></p>
+  {% else %}
+  <p>This account is not linked to a roster name yet, so these sessions are not on a team. <a href="{{ url_for('claim_roster') }}">Claim your name</a> or ask an admin to link it.</p>
+  {% endif %}
+  <p class="page-sub">SkiErg and BikeErg sessions are stored and do not count. The window changes team standings only.</p>
+</section>
+{% endif %}
+
 <section class="stat-grid" aria-label="Summary">
   <article class="stat-card glass">
     <span class="stat-label">Active goals</span>
@@ -139,6 +162,11 @@
       <span class="mini-label">{{ workout_types[w.workout_key].header }}</span>
       {% elif w.label %}
       <span class="mini-label">{{ w.label }}</span>
+      {% endif %}
+      {% if w.machine == 'skierg' %}<span class="not-counted">Not counted (SkiErg)</span>
+      {% elif w.machine == 'bikeerg' %}<span class="not-counted">Not counted (BikeErg)</span>
+      {% elif w.entry_status == 'rejected' %}<span class="not-counted">Rejected — not counted</span>
+      {% elif w.entry_status == 'flagged' %}<span class="comp-pill">Flagged</span>
       {% endif %}
     </li>
     {% endfor %}

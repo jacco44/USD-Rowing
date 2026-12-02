@@ -11,7 +11,7 @@
   Add a <a href="{{ url_for('goal_new') }}">goal</a> first — we use your target 2k and the USD pacing chart to show target splits.
 </p>
 {% else %}
-<form class="panel glass form-panel" method="post" action="{{ url_for('workout_new') }}">
+<form class="panel glass form-panel" method="post" action="{{ url_for('workout_new') }}" enctype="multipart/form-data">
   <label class="field">
     <span class="field-label">Goal</span>
     <select name="goal_id" required>
@@ -27,6 +27,35 @@
       <option value="{{ key }}" {% if key == default_key %}selected{% endif %}>{{ meta.header }} · Zone {{ meta.zone }}</option>
       {% endfor %}
     </select>
+  </label>
+  <label class="field">
+    <span class="field-label">Break workout</span>
+    <select name="break_workout_key">
+      <option value="other">Other / not in the coach's set</option>
+      {% for workout in break_workouts or [] %}
+      <option value="{{ workout.key }}" {% if workout.staple %}selected{% endif %}>{{ workout.name }}{% if workout.staple %} · staple{% endif %}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label class="field">
+    <span class="field-label">Machine</span>
+    <select name="machine">
+      <option value="rower" selected>RowErg — counts toward meters, progress, and goals</option>
+      <option value="skierg">SkiErg — saved, not counted</option>
+      <option value="bikeerg">BikeErg — saved, not counted</option>
+    </select>
+  </label>
+  <label class="field">
+    <span class="field-label">Interval splits, one per line (optional)</span>
+    <textarea name="interval_splits" rows="4" placeholder="1:52.0&#10;1:53.4&#10;1:51.8&#10;1:54.0"></textarea>
+  </label>
+  <label class="field">
+    <span class="field-label">Concept2 logbook link (optional)</span>
+    <input type="url" name="logbook_url" placeholder="https://log.concept2.com/">
+  </label>
+  <label class="field">
+    <span class="field-label">Screenshot (optional, JPG or PNG)</span>
+    <input type="file" name="evidence" accept="image/jpeg,image/png,image/webp,image/gif">
   </label>
   <label class="field">
     <span class="field-label">Average split /500m</span>

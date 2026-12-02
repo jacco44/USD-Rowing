@@ -328,6 +328,46 @@ def _display_name(username: str) -> str:
     return username.split("@")[0] if "@" in username else username
 
 
+def _ensure_private_scan_table(conn) -> None:
+    """Queue of per-athlete WhatsApp imports. The scraper claims these rows."""
+    cur = conn.cursor()
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS private_scan_requests (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            username VARCHAR(255) NOT NULL,
+            phone VARCHAR(30) NOT NULL,
+            weeks INT NOT NULL,
+            status VARCHAR(20) NOT NULL DEFAULT 'queued',
+            saved_count INT NOT NULL DEFAULT 0,
+            note VARCHAR(500) NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            finished_at DATETIME NULL
+        )
+        """
+    )
+    conn.commit()
+    cur.close()
+
+
+def _latest_private_scan(conn, username: str):
+    _ensure_private_scan_table(conn)
+    cur = conn.cursor(dictionary=True)
+    cur.execute(
+        """
+        SELECT id, phone, weeks, status, saved_count, note, created_at, finished_at
+        FROM private_scan_requests
+        WHERE username = %s
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        (username,),
+    )
+    row = cur.fetchone()
+    cur.close()
+    return row
+
+
 def _ensure_whatsapp_phone_column(conn) -> None:
     """Add whatsapp_phone to rowing_users if missing (graceful migration)."""
     try:
@@ -537,17 +577,40 @@ def register():
                 "register.html", reg_form=_registration_form_values(), **REGISTER_TEMPLATE_CTX
             ), 400
 
-        two_k_raw = (request.form.get("two_k") or "").strip()
-        six_k_raw = (request.form.get("six_k") or "").strip()
-        is_coxswain_raw = (request.form.get("is_coxswain") or "").strip()
-        no_erg_times = request.form.get("no_erg_times") == "1"
-
-        if is_coxswain_raw not in ("0", "1"):
-            flash("Please indicate whether you are a coxswain.", "error")
+        try:
+            roster_id = int(request.form.get("roster_id") or "")
+        except ValueError:
+            flash("Choose your name from the team roster. Free-text names are not accepted.", "error")
             return render_template(
                 "register.html", reg_form=_registration_form_values(), **REGISTER_TEMPLATE_CTX
             ), 400
-        is_coxswain = is_coxswain_raw == "1"
+
+        import competition as competition_mod
+
+        roster_row = None
+        roster_conn = get_db_connection()
+        if roster_conn is not None:
+            try:
+                competition_mod.seed_roster(roster_conn)
+                roster_cur = roster_conn.cursor(dictionary=True)
+                roster_cur.execute(
+                    "SELECT id, claim_status, is_coxswain, full_name FROM roster WHERE id = %s",
+                    (roster_id,),
+                )
+                roster_row = roster_cur.fetchone()
+                roster_cur.close()
+            finally:
+                roster_conn.close()
+        if not roster_row or roster_row["claim_status"] != "unclaimed":
+            flash("That roster name is not available. Pick yourself from the list.", "error")
+            return render_template(
+                "register.html", reg_form=_registration_form_values(), **REGISTER_TEMPLATE_CTX
+            ), 400
+
+        two_k_raw = (request.form.get("two_k") or "").strip()
+        six_k_raw = (request.form.get("six_k") or "").strip()
+        no_erg_times = request.form.get("no_erg_times") == "1"
+        is_coxswain = bool(roster_row["is_coxswain"])
 
         two_k_seconds = None
         six_k_seconds = None
@@ -630,11 +693,12 @@ def register():
                 ), 409
 
             _ensure_whatsapp_phone_column(conn)
+            competition_mod.ensure_schema(conn)
             insert_profile = (
                 "INSERT INTO rowing_users (username, password, two_k_seconds, six_k_seconds, "
                 "is_coxswain, hr_zone1_max, hr_zone2_max, hr_zone3_max, hr_zone4_max, "
-                "hr_zone5_max, whatsapp_phone) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+                "hr_zone5_max, whatsapp_phone, roster_id, account_status) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending')"
             )
             insert_params = (
                 email_norm,
@@ -648,6 +712,7 @@ def register():
                 zone_vals[3],
                 zone_vals[4],
                 wa_phone,
+                roster_id,
             )
             try:
                 cur.execute(insert_profile, insert_params)
@@ -657,10 +722,27 @@ def register():
                     cur.execute(insert_profile, insert_params)
                 else:
                     raise
+            cur.execute(
+                """
+                UPDATE roster
+                SET claimed_by = %s, claim_status = 'pending'
+                WHERE id = %s AND claim_status = 'unclaimed'
+                """,
+                (email_norm, roster_id),
+            )
+            if cur.rowcount != 1:
+                conn.rollback()
+                flash("That name was just claimed. Pick again.", "error")
+                return render_template(
+                    "register.html", reg_form=_registration_form_values(), **REGISTER_TEMPLATE_CTX
+                ), 409
             conn.commit()
             session["user"] = email_norm
-            flash("Welcome! Your account is ready.", "success")
-            return redirect(url_for("dashboard"))
+            flash(
+                "Account created. An admin needs to approve your roster name before you can log sessions.",
+                "success",
+            )
+            return redirect(url_for("claim_roster"))
         except mysql.connector.Error as err:
             conn.rollback()
             print(f"Registration database error: {err}")
@@ -697,6 +779,9 @@ def dashboard():
     else:
         try:
             _ensure_user_profile_columns(conn)
+            import competition as competition_mod
+
+            competition_mod.ensure_schema(conn)
             cur = conn.cursor(dictionary=True)
             cur.execute(
                 "SELECT two_k_seconds, six_k_seconds, is_coxswain FROM rowing_users WHERE username = %s",
@@ -757,7 +842,7 @@ def dashboard():
             cur.execute(
                 """
                 SELECT id, workout_date, avg_split_seconds, label, workout_key,
-                       duration_seconds, distance_meters
+                       duration_seconds, distance_meters, machine, entry_status
                 FROM erg_workouts WHERE username = %s
                 ORDER BY workout_date DESC, id DESC LIMIT 12
                 """,
@@ -782,9 +867,32 @@ def dashboard():
             conn.close()
 
     celebrate = session.pop("celebrate", None)
+    break_card = None
+    card_conn = get_db_connection()
+    if card_conn is not None:
+        try:
+            import competition as competition_mod
+
+            world = competition_mod.load_world(card_conn)
+            linked = competition_mod.roster_for_user(world, user)
+            scope = competition_mod.scope_choice(request.args.get("scope"), world["board"]["phase"])
+            detail = (
+                competition_mod.detail_for(world, int(linked["id"]), scope) if linked else None
+            )
+            break_card = {
+                "board": world["board"],
+                "scope": scope,
+                "detail": detail,
+                "linked": linked is not None,
+            }
+        except mysql.connector.Error as err:
+            print(f"Break card error: {err}")
+        finally:
+            card_conn.close()
     return render_template(
         "dashboard.html",
         email=user,
+        break_card=break_card,
         workout_types=workout_types,
         stats=stats,
         recent_workouts=recent_workouts,
@@ -952,11 +1060,15 @@ def workouts_list():
     if conn:
         try:
             cur = conn.cursor(dictionary=True)
+            import competition as competition_mod
+
+            competition_mod.ensure_schema(conn)
             cur.execute(
                 """
                 SELECT w.id, w.workout_date, w.label, w.avg_split_seconds, w.pace_rating,
                        w.expected_split_seconds, w.split_delta_seconds, w.workout_key,
-                       w.duration_seconds, w.distance_meters,
+                       w.duration_seconds, w.distance_meters, w.machine, w.entry_status,
+                       w.break_workout_key,
                        g.title AS goal_title
                 FROM erg_workouts w
                 LEFT JOIN erg_goals g ON w.goal_id = g.id
@@ -995,6 +1107,19 @@ def workouts_list():
 @app.route("/workouts/new", methods=["GET", "POST"])
 def workout_new():
     user = session["user"]
+    gate = get_db_connection()
+    if gate is not None:
+        try:
+            import competition as competition_mod
+
+            blocked = competition_mod.logging_block_message(gate, user)
+            if blocked:
+                flash(blocked, "error")
+                return redirect(url_for("claim_roster"))
+        except mysql.connector.Error as err:
+            print(f"Workout gate error: {err}")
+        finally:
+            gate.close()
     chart = pacing.load_chart()
     workout_types = chart.get("workout_types", {})
     default_key = chart.get("default_steady_workout_key", "split_offset_plus_18")
@@ -1121,14 +1246,58 @@ def workout_new():
                 actual_split, expected, duration_seconds, distance_meters
             )
 
+            import competition as competition_mod
+            import competition_routes
+
+            competition_mod.ensure_schema(conn)
+            try:
+                extra = competition_routes.prepare_logged_workout(user, request.form, request.files)
+            except ValueError as err:
+                flash(str(err), "error")
+                return (
+                    render_template(
+                        "workout_new.html",
+                        goals=goals,
+                        workout_types=workout_types,
+                        default_key=default_key,
+                        today_iso=date.today().isoformat(),
+                    ),
+                    400,
+                )
+            identity = extra["break_workout_key"] or wk_key
+            try:
+                session_day = date.fromisoformat(str(workout_date)[:10])
+            except ValueError:
+                session_day = date.today()
+            duplicate_id = competition_mod.find_duplicate(
+                conn, user, session_day, identity, distance_meters
+            )
+            if duplicate_id:
+                flash(
+                    "That session is already logged for this date, workout, and meters. "
+                    "Rejected entries do not block a new one.",
+                    "error",
+                )
+                return (
+                    render_template(
+                        "workout_new.html",
+                        goals=goals,
+                        workout_types=workout_types,
+                        default_key=default_key,
+                        today_iso=date.today().isoformat(),
+                    ),
+                    409,
+                )
+
             cur.execute(
                 """
                 INSERT INTO erg_workouts (
                     username, goal_id, workout_date, label, duration_seconds, distance_meters,
                     avg_split_seconds, workout_key, pace_rating, expected_split_seconds,
-                    split_delta_seconds, notes
+                    split_delta_seconds, notes, machine, entry_status, interval_splits,
+                    logbook_url, evidence_path, break_workout_key, created_at
                 ) VALUES (
-                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                 )
                 """,
                 (
@@ -1144,10 +1313,24 @@ def workout_new():
                     expected,
                     delta,
                     notes,
+                    extra["machine"],
+                    extra["entry_status"],
+                    extra["interval_splits"],
+                    extra["logbook_url"],
+                    extra["evidence_path"],
+                    extra["break_workout_key"],
+                    extra["created_at"],
                 ),
             )
             conn.commit()
             _update_streak(conn, user, workout_date)
+            if extra["machine"] != "rower":
+                machine_name = "SkiErg" if extra["machine"] == "skierg" else "BikeErg"
+                flash(
+                    f"Saved. {machine_name} sessions are kept and do not count toward meters, progress, or goals.",
+                    "info",
+                )
+                return redirect(url_for("dashboard"))
             if is_steady:
                 flash(
                     f"Steady workout logged — {format_minutes(effective_dur / 60.0)} "
@@ -1327,12 +1510,6 @@ def goal_complete(goal_id):
 
 
 @login_required
-@app.route("/leaderboard")
-def leaderboard():
-    return redirect(url_for("dashboard"))
-
-
-@login_required
 @app.route("/profile", methods=["GET", "POST"])
 def profile():
     user = session["user"]
@@ -1351,6 +1528,8 @@ def profile():
             current_six_k=current_six_k,
             is_coxswain=is_coxswain,
             predictions_enabled=predictions_enabled,
+            private_scan=None,
+            scan_week_choices=(1, 2, 4, 8, 12),
         )
 
     if request.method == "POST":
@@ -1406,6 +1585,7 @@ def profile():
             conn.close()
         return redirect(url_for("profile"))
 
+    private_scan = None
     try:
         _ensure_whatsapp_phone_column(conn)
         _ensure_user_profile_columns(conn)
@@ -1425,6 +1605,7 @@ def profile():
             is_coxswain = bool(row.get("is_coxswain"))
             predictions_enabled = pacing.profile_supports_predictions(row)
         cur.close()
+        private_scan = _latest_private_scan(conn, user)
     except mysql.connector.Error as err:
         print(f"Profile load error: {err}")
     finally:
@@ -1437,7 +1618,71 @@ def profile():
         current_six_k=current_six_k,
         is_coxswain=is_coxswain,
         predictions_enabled=predictions_enabled,
+        private_scan=private_scan,
+        scan_week_choices=(1, 2, 4, 8, 12),
     )
+
+
+@login_required
+@app.route("/profile/private-scan", methods=["POST"])
+def profile_private_scan():
+    """Queue a WhatsApp import of this athlete's images only."""
+    user = session["user"]
+    try:
+        weeks = int(request.form.get("weeks") or "0")
+    except ValueError:
+        weeks = 0
+    if weeks not in (1, 2, 4, 8, 12):
+        flash("Choose how many weeks to scan.", "error")
+        return redirect(url_for("profile"))
+
+    conn = get_db_connection()
+    if conn is None:
+        flash("Database unavailable.", "error")
+        return redirect(url_for("profile"))
+    try:
+        phone = _user_whatsapp_phone(conn, user)
+        digits = re.sub(r"\D", "", phone or "")
+        if len(digits) < 10:
+            flash("Save your WhatsApp number before scanning.", "error")
+            return redirect(url_for("profile"))
+        current = _latest_private_scan(conn, user)
+        if current and current.get("status") in ("queued", "running"):
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT id FROM private_scan_requests
+                WHERE id = %s AND created_at > NOW() - INTERVAL 45 MINUTE
+                """,
+                (current["id"],),
+            )
+            still_active = cur.fetchone()
+            cur.close()
+            if still_active:
+                flash("A scan for your number is already waiting.", "info")
+                return redirect(url_for("profile"))
+        cur = conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO private_scan_requests (username, phone, weeks, status)
+            VALUES (%s, %s, %s, 'queued')
+            """,
+            (user, digits, weeks),
+        )
+        conn.commit()
+        cur.close()
+        flash(
+            f"Scan queued for the last {weeks} week{'s' if weeks != 1 else ''}. "
+            "Images from your number will show up under My scans when it finishes.",
+            "success",
+        )
+    except mysql.connector.Error as err:
+        conn.rollback()
+        print(f"Private scan queue error: {err}")
+        flash("Could not queue the scan.", "error")
+    finally:
+        conn.close()
+    return redirect(url_for("profile"))
 
 
 def _row_workout_date_as_date(value) -> date:
@@ -1618,12 +1863,22 @@ def my_scans_list():
                   AND (
                     s.matched_username = %s
                     OR w.id IS NOT NULL
-                    OR (%s != '' AND REGEXP_REPLACE(s.sender_phone, '[^0-9]', '') = %s)
+                    OR (
+                      %s != ''
+                      AND (
+                        REGEXP_REPLACE(s.sender_phone, '[^0-9]', '') = %s
+                        OR (
+                          CHAR_LENGTH(%s) >= 10
+                          AND CHAR_LENGTH(REGEXP_REPLACE(s.sender_phone, '[^0-9]', '')) >= 10
+                          AND RIGHT(REGEXP_REPLACE(s.sender_phone, '[^0-9]', ''), 10) = RIGHT(%s, 10)
+                        )
+                      )
+                    )
                   )
                 ORDER BY s.received_at DESC
                 LIMIT 80
                 """,
-                (user, user, sender_norm, sender_norm),
+                (user, user, sender_norm, sender_norm, sender_norm, sender_norm),
             )
             rows = cur.fetchall()
             cur.close()
@@ -2485,6 +2740,11 @@ def admin_scan_reject(scan_id):
         finally:
             conn.close()
     return redirect(url_for("admin_scans"))
+
+
+import competition_routes
+
+competition_routes.init_competition(app, login_required, admin_required)
 
 
 if __name__ == "__main__":

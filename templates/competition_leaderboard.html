@@ -1,0 +1,61 @@
+{% extends "layout_app.html" %}
+{% block title %}Individual leaderboard · USD Men's Rowing{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">Individual leaderboard</h1>
+  <p class="page-sub">RowErg meters only. SkiErg and BikeErg sessions are stored and do not count.</p>
+</div>
+
+{% if board %}
+<p class="comp-banner comp-{{ board.phase }}">{{ board.label }}</p>
+<nav class="scope-toggle" aria-label="Which sessions to include">
+  <a href="{{ url_for('leaderboard', scope='window') }}" class="{% if scope == 'window' %}is-on{% endif %}">Break window only</a>
+  <a href="{{ url_for('leaderboard', scope='all') }}" class="{% if scope == 'all' %}is-on{% endif %}">All time</a>
+</nav>
+<p class="page-sub">
+  {% if scope == 'window' %}
+  These numbers use the session date inside the break window. Logging a session the next morning still counts, because the date you enter is the one that matters.
+  {% else %}
+  All-time totals keep moving before, during, and after the break. They are not the team score.
+  {% endif %}
+</p>
+
+<div class="panel glass" style="padding:0;overflow:hidden;">
+  <table class="data-table" style="margin:0">
+    <thead>
+      <tr>
+        <th style="padding-left:1.1rem">Rower</th>
+        <th>Team</th>
+        <th>Meters</th>
+        <th>Workouts</th>
+        <th>Progress</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in rows %}
+      <tr>
+        <td style="padding-left:1.1rem;font-weight:600">
+          {% if row.is_me %}
+          <a href="{{ url_for('my_rowing', scope=scope) }}">{{ row.name }}</a>
+          {% else %}
+          {{ row.name }}
+          {% endif %}
+          {% if row.is_coxswain %}<span class="comp-pill">cox</span>{% endif %}
+        </td>
+        <td>{{ row.team_number }}</td>
+        <td>{{ "{:,}".format(row.meters|round|int) }}</td>
+        <td>{{ row.workouts }}</td>
+        <td>
+          {% if row.enough %}{{ "%.1f"|format(row.progress) }}
+          {% else %}<span class="mini-label">not enough pace data</span>{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+<p class="page-sub">Progress is blank until a rower has a baseline and a later session on the same workout. Open your own name for the chart, personal bests, weekly meters, and private goals.</p>
+{% else %}
+<p class="empty-hint glass empty-panel">Leaderboard is unavailable.</p>
+{% endif %}
+{% endblock %}
