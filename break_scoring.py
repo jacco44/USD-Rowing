@@ -328,10 +328,23 @@ def member_progress(
     consistency_weight = float(scoring.get("consistency_weight", 0.3))
     flag_gap = float(scoring.get("baseline_flag_seconds_slower_than_2k_split", 40))
 
+    tracked = [key for key in recommended if key]
+    use_consistency = bool(tracked)
+    if not tracked:
+        tracked = sorted(
+            {
+                session.workout_type
+                for session in sessions
+                if session.rower_id == member.member_id
+                and session.workout_type
+                and counts_as_erg(session)
+            }
+        )
+
     type_rows = []
     pace_scores: list[float] = []
     flags: list[str] = []
-    for workout_type in recommended:
+    for workout_type in tracked:
         baseline, source, used = _baseline(
             member,
             sessions,
@@ -373,22 +386,26 @@ def member_progress(
     done = _types_completed(
         member,
         sessions,
-        recommended,
+        tracked if use_consistency else [],
         scope=scope,
         window_start=window_start,
         window_end=window_end,
     )
-    consistency = consistency_score(done, len(list(recommended)))
+    consistency = consistency_score(done, len(tracked)) if use_consistency else None
     pace = sum(pace_scores) / len(pace_scores) if pace_scores else None
     score = None
     if pace is not None:
-        score = rower_progress_value(pace, consistency, pace_weight, consistency_weight)
+        score = (
+            rower_progress_value(pace, consistency, pace_weight, consistency_weight)
+            if use_consistency
+            else pace
+        )
     return {
         "score": score,
         "pace": pace,
         "consistency": consistency,
         "types_completed": done,
-        "types_recommended": len(list(recommended)),
+        "types_recommended": len(tracked) if use_consistency else 0,
         "enough": score is not None,
         "types": type_rows,
         "soft_baselines": flags,

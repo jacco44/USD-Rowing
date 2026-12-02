@@ -1,0 +1,23 @@
+{% extends "layout_app.html" %}
+{% block title %}WhatsApp login · USD Men's Rowing{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">WhatsApp login</h1>
+  <p class="page-sub">The scraper runs on this server. When WhatsApp asks for a new login, the QR code shows up here instead of in the terminal.</p>
+</div>
+
+<section class="panel glass wa-login">
+  {% if wa.status == 'ready' %}
+  <p class="page-sub" style="margin:0">WhatsApp is connected. The scraper is watching the workouts group.</p>
+  {% elif has_qr %}
+  <p class="page-sub">On the phone that should own this scraper, open WhatsApp, then Linked devices, then Link a device, and scan this code. It refreshes on its own. Reload this page if it expires.</p>
+  <img class="wa-qr" src="{{ url_for('admin_whatsapp_qr') }}" alt="WhatsApp login QR code">
+  {% else %}
+  <p class="page-sub" style="margin:0">{{ wa.message or 'No login code yet.' }}</p>
+  {% endif %}
+  {% if stale %}
+  <p class="page-sub">The scraper has not updated in a few minutes. On the server, run <code>npm start</code> inside <code>wa_scraper</code>, then reload this page.</p>
+  {% endif %}
+  <p class="mini-label" style="margin-top:0.85rem">Status: {{ wa.status or 'unknown' }}{% if wa.updated %} · {{ wa.updated }}{% endif %}</p>
+</section>
+{% endblock %}

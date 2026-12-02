@@ -27,15 +27,6 @@
     </select>
   </label>
   <label class="field">
-    <span class="field-label">Break workout</span>
-    <select name="break_workout_key">
-      <option value="other" {% if not entry.break_workout_key %}selected{% endif %}>Other / not in the set</option>
-      {% for workout in workouts %}
-      <option value="{{ workout.key }}" {% if entry.break_workout_key == workout.key %}selected{% endif %}>{{ workout.name }}</option>
-      {% endfor %}
-    </select>
-  </label>
-  <label class="field">
     <span class="field-label">Status</span>
     <select name="entry_status">
       {% for status in ['accepted', 'flagged', 'rejected'] %}

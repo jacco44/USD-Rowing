@@ -1,3 +1,7 @@
 __pycache__
 .passwords
-data/session_uploads/ 
+data/session_uploads/
+wa_scraper/wa_login.json
+wa_scraper/wa_login.png
+wa_scraper/.wwebjs_auth/ 
+wa_scraper/node_modules/

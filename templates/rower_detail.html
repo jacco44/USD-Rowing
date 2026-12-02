@@ -37,7 +37,8 @@
     <span class="stat-value">{% if detail.progress.enough %}{{ "%.1f"|format(detail.progress.score) }}{% else %}—{% endif %}</span>
     <span class="stat-hint">
       {% if detail.progress.enough %}
-      Pace {{ "%.0f"|format(detail.progress.pace) }} · consistency {{ "%.0f"|format(detail.progress.consistency) }}
+      Pace {{ "%.0f"|format(detail.progress.pace) }}
+      {% if detail.progress.consistency is not none %} · consistency {{ "%.0f"|format(detail.progress.consistency) }}{% endif %}
       {% else %}
       Needs a baseline and a later session
       {% endif %}

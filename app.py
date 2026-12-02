@@ -6,7 +6,7 @@ import re
 import secrets
 import threading
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from datetime import date as date_class  # alias used in goals_list for clarity
 from functools import wraps
 from pathlib import Path
@@ -698,7 +698,7 @@ def register():
                 "INSERT INTO rowing_users (username, password, two_k_seconds, six_k_seconds, "
                 "is_coxswain, hr_zone1_max, hr_zone2_max, hr_zone3_max, hr_zone4_max, "
                 "hr_zone5_max, whatsapp_phone, roster_id, account_status) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending')"
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'approved')"
             )
             insert_params = (
                 email_norm,
@@ -725,7 +725,7 @@ def register():
             cur.execute(
                 """
                 UPDATE roster
-                SET claimed_by = %s, claim_status = 'pending'
+                SET claimed_by = %s, claim_status = 'approved'
                 WHERE id = %s AND claim_status = 'unclaimed'
                 """,
                 (email_norm, roster_id),
@@ -738,11 +738,8 @@ def register():
                 ), 409
             conn.commit()
             session["user"] = email_norm
-            flash(
-                "Account created. An admin needs to approve your roster name before you can log sessions.",
-                "success",
-            )
-            return redirect(url_for("claim_roster"))
+            flash("Account created and linked to your roster name.", "success")
+            return redirect(url_for("dashboard"))
         except mysql.connector.Error as err:
             conn.rollback()
             print(f"Registration database error: {err}")
@@ -1115,7 +1112,7 @@ def workout_new():
             blocked = competition_mod.logging_block_message(gate, user)
             if blocked:
                 flash(blocked, "error")
-                return redirect(url_for("claim_roster"))
+                return redirect(url_for("dashboard"))
         except mysql.connector.Error as err:
             print(f"Workout gate error: {err}")
         finally:
@@ -2550,6 +2547,47 @@ def admin_scans_process_pending():
     return redirect(url_for("admin_scans"))
 
 
+_WA_DIR = Path(__file__).resolve().parent / "wa_scraper"
+_WA_LOGIN = _WA_DIR / "wa_login.json"
+_WA_QR = _WA_DIR / "wa_login.png"
+
+
+@app.route("/admin/whatsapp")
+@admin_required
+def admin_whatsapp():
+    status = {
+        "status": "offline",
+        "message": "The scraper has not reported in. Start it on this server, then reload this page.",
+    }
+    if _WA_LOGIN.is_file():
+        try:
+            loaded = json.loads(_WA_LOGIN.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                status = loaded
+        except (OSError, json.JSONDecodeError):
+            status = {"status": "error", "message": "Could not read the scraper status file."}
+    stale = False
+    updated = status.get("updated")
+    if updated and status.get("status") != "ready":
+        try:
+            stamp = datetime.fromisoformat(str(updated).replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            stale = (datetime.now(timezone.utc) - stamp).total_seconds() > 180
+        except ValueError:
+            stale = False
+    has_qr = _WA_QR.is_file() and status.get("status") == "qr"
+    return render_template("admin_whatsapp.html", wa=status, stale=stale, has_qr=has_qr)
+
+
+@app.route("/admin/whatsapp/qr.png")
+@admin_required
+def admin_whatsapp_qr():
+    if not _WA_QR.is_file():
+        return "No QR code yet", 404
+    return send_file(_WA_QR, mimetype="image/png", max_age=0)
+
+
 @admin_required
 @app.route("/admin/scans/<int:scan_id>")
 def admin_scan_detail(scan_id):
@@ -2589,8 +2627,26 @@ def admin_scan_detail(scan_id):
         flash("Scan not found.", "error")
         return redirect(url_for("admin_scans"))
 
+    received = scan.get("received_at")
+    if isinstance(received, str):
+        try:
+            scan["received_at"] = datetime.fromisoformat(received.replace("Z", ""))
+        except ValueError:
+            scan["received_at"] = None
+    elif received is not None and not isinstance(received, (datetime, date)):
+        scan["received_at"] = None
+
     chart = pacing.load_chart()
     import json as _json
+    from decimal import Decimal
+
+    def _json_ready(value):
+        if isinstance(value, Decimal):
+            return float(value)
+        if isinstance(value, (datetime, date)):
+            return value.isoformat()
+        raise TypeError(f"{type(value).__name__} is not JSON serializable")
+
     return render_template(
         "admin_scan_detail.html",
         scan=scan,
@@ -2598,7 +2654,8 @@ def admin_scan_detail(scan_id):
         goals_by_user_json=_json.dumps(
             {u: [{"id": g["id"], "title": g["title"],
                   "target_seconds": g["target_seconds"]} for g in gs]
-             for u, gs in goals_by_user.items()}
+             for u, gs in goals_by_user.items()},
+            default=_json_ready,
         ),
         workout_types=chart.get("workout_types", {}),
         format_split=pacing.format_split,

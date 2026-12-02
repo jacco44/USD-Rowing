@@ -244,7 +244,7 @@
             {% for key, wt in workout_types.items() %}
             <option value="{{ key }}"
               {% if key == scan.detected_workout_key %}selected{% endif %}>
-              {{ wt.label if wt.label is defined else key }}
+              {{ wt.header if wt.header is defined else key }}
             </option>
             {% endfor %}
           </select>

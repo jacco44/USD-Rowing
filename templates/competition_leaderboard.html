@@ -3,14 +3,20 @@
 {% block content %}
 <div class="page-head">
   <h1 class="page-title">Individual leaderboard</h1>
-  <p class="page-sub">RowErg meters only. SkiErg and BikeErg sessions are stored and do not count.</p>
+  <p class="page-sub">RowErg meters only. SkiErg and BikeErg sessions are stored and do not count. Open a rower for recent workouts and splits.</p>
 </div>
 
 {% if board %}
 <p class="comp-banner comp-{{ board.phase }}">{{ board.label }}</p>
 <nav class="scope-toggle" aria-label="Which sessions to include">
-  <a href="{{ url_for('leaderboard', scope='window') }}" class="{% if scope == 'window' %}is-on{% endif %}">Break window only</a>
-  <a href="{{ url_for('leaderboard', scope='all') }}" class="{% if scope == 'all' %}is-on{% endif %}">All time</a>
+  <a href="{{ url_for('leaderboard', scope='window', team=team_filter or none) }}" class="{% if scope == 'window' %}is-on{% endif %}">Break window only</a>
+  <a href="{{ url_for('leaderboard', scope='all', team=team_filter or none) }}" class="{% if scope == 'all' %}is-on{% endif %}">All time</a>
+</nav>
+<nav class="scope-toggle" aria-label="Filter by team">
+  <a href="{{ url_for('leaderboard', scope=scope) }}" class="{% if not team_filter %}is-on{% endif %}">All teams</a>
+  {% for n in range(1, 7) %}
+  <a href="{{ url_for('leaderboard', scope=scope, team=n) }}" class="{% if team_filter == n %}is-on{% endif %}">Team {{ n }}</a>
+  {% endfor %}
 </nav>
 <p class="page-sub">
   {% if scope == 'window' %}
@@ -20,41 +26,65 @@
   {% endif %}
 </p>
 
-<div class="panel glass" style="padding:0;overflow:hidden;">
-  <table class="data-table" style="margin:0">
-    <thead>
-      <tr>
-        <th style="padding-left:1.1rem">Rower</th>
-        <th>Team</th>
-        <th>Meters</th>
-        <th>Workouts</th>
-        <th>Progress</th>
-      </tr>
-    </thead>
-    <tbody>
-      {% for row in rows %}
-      <tr>
-        <td style="padding-left:1.1rem;font-weight:600">
-          {% if row.is_me %}
-          <a href="{{ url_for('my_rowing', scope=scope) }}">{{ row.name }}</a>
-          {% else %}
-          {{ row.name }}
-          {% endif %}
-          {% if row.is_coxswain %}<span class="comp-pill">cox</span>{% endif %}
-        </td>
-        <td>{{ row.team_number }}</td>
-        <td>{{ "{:,}".format(row.meters|round|int) }}</td>
-        <td>{{ row.workouts }}</td>
-        <td>
-          {% if row.enough %}{{ "%.1f"|format(row.progress) }}
-          {% else %}<span class="mini-label">not enough pace data</span>{% endif %}
-        </td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
+<div class="panel glass lb-board">
+  <div class="lb-head">
+    <span>Rower</span>
+    <span>Team</span>
+    <span>Meters</span>
+    <span>Workouts</span>
+    <span>Progress</span>
+  </div>
+  {% for row in rows %}
+  <details class="lb-person">
+    <summary>
+      <span class="lb-name">
+        {% if row.is_me %}
+        <a href="{{ url_for('my_rowing', scope=scope) }}">{{ row.name }}</a>
+        {% else %}
+        <a href="{{ url_for('rower_detail', roster_id=row.roster_id, scope=scope) }}">{{ row.name }}</a>
+        {% endif %}
+        {% if row.is_coxswain %}<span class="comp-pill">cox</span>{% endif %}
+      </span>
+      <span>{{ row.team_number }}</span>
+      <span>{{ "{:,}".format(row.meters|round|int) }}</span>
+      <span>{{ row.workouts }}</span>
+      <span>
+        {% if row.enough %}{{ "%.1f"|format(row.progress) }}
+        {% else %}<span class="mini-label">not enough pace data</span>{% endif %}
+      </span>
+    </summary>
+    <div class="lb-detail">
+      {% if row.recent %}
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Date</th>
+            <th>Workout</th>
+            <th>Split</th>
+            <th>Meters</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for session in row.recent %}
+          <tr>
+            <td>{{ session.date }}</td>
+            <td>{{ session.name }}{% if session.note %} <span class="not-counted">{{ session.note }}</span>{% endif %}</td>
+            <td>{% if session.split %}{{ session.split }}{% else %}—{% endif %}</td>
+            <td>{{ "{:,}".format(session.meters|round|int) }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% else %}
+      <p class="page-sub" style="margin:0">No sessions in this view yet.</p>
+      {% endif %}
+    </div>
+  </details>
+  {% else %}
+  <p class="page-sub" style="padding:1rem 1.1rem">No rowers on this team.</p>
+  {% endfor %}
 </div>
-<p class="page-sub">Progress is blank until a rower has a baseline and a later session on the same workout. Open your own name for the chart, personal bests, weekly meters, and private goals.</p>
+<p class="page-sub">Progress stays blank until a rower has a baseline and a later session of the same workout. The list shows the six most recent sessions in this view.</p>
 {% else %}
 <p class="empty-hint glass empty-panel">Leaderboard is unavailable.</p>
 {% endif %}

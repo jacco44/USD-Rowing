@@ -30,7 +30,6 @@ def init_competition(app, login_required, admin_required) -> None:
         methods=["POST"],
     )
     app.add_url_rule("/roster/<int:roster_id>", "rower_detail", login_required(rower_detail))
-    app.add_url_rule("/claim", "claim_roster", login_required(claim_roster), methods=["GET", "POST"])
     app.add_url_rule(
         "/workouts/<int:workout_id>/evidence",
         "workout_evidence",
@@ -63,15 +62,6 @@ def init_competition(app, login_required, admin_required) -> None:
             return {"roster_choices": []}
         finally:
             conn.close()
-
-    @app.context_processor
-    def inject_break_workouts():
-        if request.endpoint != "workout_new":
-            return {}
-        try:
-            return {"break_workouts": competition.load_config().get("workouts") or []}
-        except OSError:
-            return {"break_workouts": []}
 
     @app.context_processor
     def inject_roster_claim():
@@ -120,10 +110,40 @@ def leaderboard():
 
     board = world["board"]
     scope = competition.scope_choice(_scope(), board["phase"])
+    try:
+        team_filter = int(request.args.get("team") or 0)
+    except ValueError:
+        team_filter = 0
+    if team_filter not in range(1, 7):
+        team_filter = 0
+    start, end, _deadline = competition.window_bounds(world["config"])
+    chart = pacing.load_chart().get("workout_types", {})
+    recent_by_id: dict[str, list] = {}
+    ordered = sorted(world["sessions"], key=lambda item: (item.session_date, item.session_id or ""), reverse=True)
+    for item in ordered:
+        if scope == "window" and not competition.break_scoring.in_window(item, start, end):
+            continue
+        bucket = recent_by_id.setdefault(item.rower_id, [])
+        if len(bucket) >= 6:
+            continue
+        meta = chart.get(item.workout_type or "") or {}
+        header = meta.get("header") if isinstance(meta, dict) else None
+        split = competition.break_scoring.effective_split(item)
+        bucket.append(
+            {
+                "date": item.session_date,
+                "name": header or item.workout_type or "Workout",
+                "split": pacing.format_split(split) if split is not None else None,
+                "meters": item.meters,
+                "note": competition.break_scoring.excluded_reason(item),
+            }
+        )
     mine = competition.roster_for_user(world, session["user"])
     rows = []
     for individual in world["board"]["individuals"]:
         member = individual["member"]
+        if team_filter and member.team_number != team_filter:
+            continue
         progress = competition.progress_for_scope(individual, scope)
         rows.append(
             {
@@ -136,6 +156,7 @@ def leaderboard():
                 "progress": progress["score"],
                 "enough": progress["enough"],
                 "is_me": mine is not None and str(mine["id"]) == member.member_id,
+                "recent": recent_by_id.get(member.member_id, []),
             }
         )
     rows.sort(key=lambda row: (-(row["meters"] or 0), row["name"]))
@@ -144,6 +165,7 @@ def leaderboard():
         board=board,
         rows=rows,
         scope=scope,
+        team_filter=team_filter,
         window=world["config"].get("window") or {},
     )
 
@@ -233,14 +255,7 @@ def _render_self(username: str):
         world = competition.load_world(conn)
         roster = competition.roster_for_user(world, username)
         if roster is None:
-            pending = competition.account_row(conn, username)
-            choices = competition.unclaimed_roster(conn)
-            return render_template(
-                "claim.html",
-                pending=pending,
-                roster_choices=choices,
-                block=block,
-            )
+            return render_template("roster_unlinked.html")
         scope = competition.scope_choice(_scope(), world["board"]["phase"])
         detail = competition.detail_for(world, int(roster["id"]), scope)
         goals = _goals_for(conn, username)
@@ -268,7 +283,10 @@ def _detail_template(world, roster, detail, snapshots, scope, viewer_is_self: bo
         charts=charts,
         goals=snapshots,
         scope=scope,
-        workouts=world["config"].get("workouts") or [],
+        workouts=[
+            {"key": key, "name": (meta or {}).get("header", key)}
+            for key, meta in pacing.load_chart().get("workout_types", {}).items()
+        ],
         viewer_is_self=viewer_is_self,
         window=world["config"].get("window") or {},
     )
@@ -299,8 +317,8 @@ def my_season_goal_add():
         return redirect(url_for("my_rowing"))
     try:
         if competition.logging_block_message(conn, user):
-            flash("Goals can be saved after your roster claim is approved.", "error")
-            return redirect(url_for("claim_roster"))
+            flash("Your account has to be approved before you can save a goal.", "error")
+            return redirect(url_for("dashboard"))
         kind = (request.form.get("goal_kind") or "").strip()
         if kind not in {"weekly_meters", "workouts_per_week", "target_split"}:
             flash("Choose a goal type.", "error")
@@ -308,8 +326,9 @@ def my_season_goal_add():
         workout_key = (request.form.get("workout_key") or "").strip() or None
         title = (request.form.get("title") or "").strip() or None
         if kind == "target_split":
-            if workout_key not in competition.recommended_keys():
-                flash("Pick a workout from the coach's list.", "error")
+            chart_keys = pacing.load_chart().get("workout_types", {})
+            if workout_key not in chart_keys:
+                flash("Pick a workout type.", "error")
                 return redirect(url_for("my_rowing"))
             try:
                 target = float(pacing.parse_split(request.form.get("target_split") or ""))
@@ -780,8 +799,9 @@ def _save_baseline(conn) -> None:
     competition.ensure_schema(conn)
     roster_id = int(request.form.get("roster_id") or 0)
     workout_key = (request.form.get("workout_key") or "").strip()
-    if workout_key not in competition.recommended_keys():
-        raise ValueError("Pick a workout from the coach's list.")
+    chart_keys = pacing.load_chart().get("workout_types", {})
+    if workout_key not in chart_keys:
+        raise ValueError("Pick a workout type from the log.")
     raw = (request.form.get("baseline_split") or "").strip()
     cur = conn.cursor()
     if not raw:
@@ -844,11 +864,7 @@ def _update_entry(conn, workout_id: int) -> None:
     machine = (request.form.get("machine") or "rower").strip().lower()
     if machine not in {"rower", "skierg", "bikeerg"}:
         raise ValueError("Machine must be RowErg, SkiErg, or BikeErg.")
-    break_key = (request.form.get("break_workout_key") or "").strip() or None
-    if break_key and break_key not in competition.recommended_keys() and break_key != "other":
-        raise ValueError("Unknown workout type.")
-    if break_key == "other":
-        break_key = None
+    break_key = None
     status = (request.form.get("entry_status") or "accepted").strip()
     if status not in {"accepted", "flagged", "rejected"}:
         raise ValueError("Status must be accepted, flagged, or rejected.")

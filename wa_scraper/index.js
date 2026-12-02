@@ -19,6 +19,33 @@ const PROJECT_ROOT = path.resolve(__dirname, '..');
 const PYTHON_BIN = process.env.PYTHON_PATH || (process.platform === 'win32' ? 'python' : 'python3');
 const RUN_OCR_SCRIPT = path.join(PROJECT_ROOT, 'run_ocr.py');
 const LOG_FILE = path.join(__dirname, 'scraper.log');
+const LOGIN_STATUS_PATH = path.join(__dirname, 'wa_login.json');
+const LOGIN_QR_PATH = path.join(__dirname, 'wa_login.png');
+let _loginState = 'starting';
+let _loginMessage = 'Scraper is starting. The login code appears on the WA Login page when WhatsApp asks for one.';
+
+function writeLoginStatus(status, message) {
+  _loginState = status;
+  if (message) _loginMessage = message;
+  try {
+    fs.writeFileSync(LOGIN_STATUS_PATH, JSON.stringify({
+      status: _loginState,
+      message: _loginMessage,
+      updated: new Date().toISOString(),
+    }));
+  } catch (err) {
+    log('ERROR', 'Could not write WhatsApp login status:', err.message);
+  }
+}
+
+function clearLoginQr() {
+  if (!fs.existsSync(LOGIN_QR_PATH)) return;
+  try {
+    fs.unlinkSync(LOGIN_QR_PATH);
+  } catch (err) {
+    log('WARN', 'Could not remove old QR image:', err.message);
+  }
+}
 
 if (!fs.existsSync(MEDIA_DIR)) {
   fs.mkdirSync(MEDIA_DIR, { recursive: true });
@@ -118,22 +145,48 @@ const client = new Client({
 
 // ── Event handlers ──────────────────────────────────────────────────────────
 client.on('qr', (qr) => {
-  log('INFO', 'Scan this QR code with your WhatsApp phone:');
+  log('INFO', 'Scan this QR code with your WhatsApp phone (also shown at /admin/whatsapp):');
   qrcode.generate(qr, { small: true });
+  try {
+    const QRCode = require('qrcode');
+    QRCode.toFile(LOGIN_QR_PATH, qr, { width: 360, margin: 1 })
+      .then(() => {
+        writeLoginStatus('qr', 'Scan the code on the WA Login page. On the phone, open WhatsApp, then Linked devices, then Link a device.');
+      })
+      .catch((err) => {
+        log('ERROR', 'Could not write QR image:', err.message);
+        writeLoginStatus('qr_error', 'WhatsApp asked for a login, but the QR image could not be written.');
+      });
+  } catch (err) {
+    log('ERROR', 'QR image module missing:', err.message);
+    writeLoginStatus('qr_error', 'WhatsApp asked for a login. On the server, run npm install inside wa_scraper, then restart the scraper.');
+  }
 });
 
-client.on('authenticated', () => log('INFO', 'Session authenticated'));
+client.on('authenticated', () => {
+  log('INFO', 'Session authenticated');
+  clearLoginQr();
+  writeLoginStatus('authenticated', 'Phone confirmed. Waiting for the scraper to finish connecting.');
+});
 
-client.on('auth_failure', (msg) => log('ERROR', 'Auth failure:', msg));
+client.on('auth_failure', (msg) => {
+  log('ERROR', 'Auth failure:', msg);
+  clearLoginQr();
+  writeLoginStatus('auth_failure', 'WhatsApp rejected the login. Restart the scraper and scan the new code on the WA Login page.');
+});
 
 client.on('disconnected', (reason) => {
   log('WARN', 'Client disconnected:', reason);
+  clearLoginQr();
+  writeLoginStatus('disconnected', 'WhatsApp disconnected. Restart the scraper and scan the new code on the WA Login page.');
 });
 
 let _readyTimer = null;
 
 client.on('ready', async () => {
   if (_readyTimer) clearTimeout(_readyTimer);
+  clearLoginQr();
+  writeLoginStatus('ready', 'WhatsApp is connected. The scraper is watching the workouts group.');
   log('INFO', `Client ready — watching group "${GROUP_NAME}"`);
   if (INITIAL_LIMIT > 0) {
     await scrapeRecent().catch((e) => log('ERROR', 'Initial scrape failed:', e && e.stack ? e.stack : String(e)));
@@ -707,6 +760,8 @@ async function pollPrivateScans() {
 }
 
 // ── Start ───────────────────────────────────────────────────────────────────
+writeLoginStatus('starting', 'Scraper is starting. If WhatsApp needs a login, the code will show on the WA Login page.');
+setInterval(() => writeLoginStatus(_loginState), 60000);
 log('INFO', `Starting WhatsApp scraper for group "${GROUP_NAME}"`);
 log('INFO', `Media directory: ${MEDIA_DIR}`);
 log('INFO', `Automatic OCR: ${AUTO_OCR ? 'on' : 'off'} (${PYTHON_BIN} ${RUN_OCR_SCRIPT})`);

@@ -29,15 +29,6 @@
     </select>
   </label>
   <label class="field">
-    <span class="field-label">Break workout</span>
-    <select name="break_workout_key">
-      <option value="other">Other / not in the coach's set</option>
-      {% for workout in break_workouts or [] %}
-      <option value="{{ workout.key }}" {% if workout.staple %}selected{% endif %}>{{ workout.name }}{% if workout.staple %} · staple{% endif %}</option>
-      {% endfor %}
-    </select>
-  </label>
-  <label class="field">
     <span class="field-label">Machine</span>
     <select name="machine">
       <option value="rower" selected>RowErg — counts toward meters, progress, and goals</option>

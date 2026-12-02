@@ -31,6 +31,7 @@
       {% if is_admin %}
       <a href="{{ url_for('admin_competition') }}" style="color:#f59e0b;border-color:rgba(245,158,11,0.35);background:rgba(245,158,11,0.1)">Competition</a>
       <a href="{{ url_for('admin_scans') }}" style="color:#f59e0b;border-color:rgba(245,158,11,0.35);background:rgba(245,158,11,0.1)">WA Scans</a>
+      <a href="{{ url_for('admin_whatsapp') }}" style="color:#f59e0b;border-color:rgba(245,158,11,0.35);background:rgba(245,158,11,0.1)">WA Login</a>
       {% endif %}
       <a href="{{ url_for('logout') }}" class="nav-muted">Log out</a>
     </nav>
@@ -65,7 +66,7 @@
       {% endif %}
     {% endwith %}
     {% if roster_claim_pending %}
-    <p class="comp-banner comp-before">Your roster claim is waiting for admin approval. You can look around, but new sessions stay locked until it is accepted.</p>
+    <p class="comp-banner comp-before">This account is not approved yet, so new sessions stay locked until an admin approves it on the roster.</p>
     {% endif %}
     {% block content %}{% endblock %}
   </main>

@@ -87,8 +87,8 @@ def window_bounds(config: dict | None = None) -> tuple[date | None, date | None,
 
 
 def recommended_keys(config: dict | None = None) -> list[str]:
-    config = config or load_config()
-    return [row["key"] for row in config.get("workouts") or [] if row.get("key")]
+    """No separate coach workout list. Progress uses the workout type already on the log."""
+    return []
 
 
 def workout_name(key: str | None, config: dict | None = None) -> str:
@@ -98,6 +98,14 @@ def workout_name(key: str | None, config: dict | None = None) -> str:
     for row in config.get("workouts") or []:
         if row.get("key") == key:
             return row.get("name") or key
+    try:
+        import pacing
+
+        meta = (pacing.load_chart().get("workout_types") or {}).get(key) or {}
+        if meta.get("header"):
+            return meta["header"]
+    except (OSError, ValueError):
+        pass
     return key
 
 
@@ -256,8 +264,8 @@ def logging_block_message(conn, username: str) -> str | None:
     status = (row.get("account_status") or "approved").lower()
     if status != "approved":
         return (
-            "Your roster claim is waiting for admin approval. "
-            "You can look around, but sessions can't be logged yet."
+            "This account is not approved yet. "
+            "An admin can approve it from the roster before sessions can be logged."
         )
     return None
 
@@ -354,7 +362,7 @@ def load_world(conn) -> dict:
                 rower_id=roster_id,
                 session_date=_as_date(row["workout_date"]) or today_local(),
                 meters=float(row["distance_meters"] or 0),
-                workout_type=row.get("break_workout_key") or None,
+                workout_type=row.get("workout_key") or None,
                 avg_split_seconds=(
                     float(row["avg_split_seconds"]) if row.get("avg_split_seconds") is not None else None
                 ),
@@ -437,7 +445,13 @@ def detail_for(world: dict, roster_id: int, scope: str) -> dict | None:
     start, end, _deadline = window_bounds(config)
     member = individual["member"]
     sessions = world["sessions"]
-    keys = recommended_keys(config)
+    keys = []
+    seen: set[str] = set()
+    for session in sessions:
+        if session.rower_id != member.member_id or not session.workout_type or session.workout_type in seen:
+            continue
+        seen.add(session.workout_type)
+        keys.append(session.workout_type)
     charts = []
     for key in keys:
         points = break_scoring.series_for_type(
@@ -659,11 +673,10 @@ def scoring_blurb(config: dict) -> str:
         f"Mileage ({mileage:.0f}) is {mileage:.0f} × (this team's average meters per counted member "
         f"÷ the highest team's average). A coxswain with no RowErg meters is left out of the average; "
         f"a rower with zero meters stays in it. "
-        f"Progress ({progress:.0f}) averages the rowers who have a baseline and a later session on the "
-        f"same workout, then scales the same way. "
-        f"A rower's own score is {pace:.0%} pace and {consistency:.0%} consistency. "
-        f"Pace is the percent change in split versus baseline, capped at ±{cap:.0%}, "
-        f"using the average of the last {recent} sessions of that type. No change scores the middle of the pace scale. "
+        f"Progress ({progress:.0f}) averages rowers who have a baseline and a later session of the same "
+        f"logged workout type, then scales the same way. "
+        f"Pace is the percent change in split versus that baseline, capped at ±{cap:.0%}, "
+        f"using the average of the last {recent} sessions. No change scores the middle of the scale. "
         f"Challenges ({challenge:.0f}) are one number per team, entered by an admin. "
         f"Only accepted RowErg sessions dated inside the window count toward team scores."
     )

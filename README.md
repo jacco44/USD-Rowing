@@ -14,7 +14,7 @@ Dates live in `data/break_competition.json` under `window`, and on **Admin → C
 - Before the window, team standings say the competition has not started. After the end date they are labeled final. Individual pages keep updating.
 - Sessions before the window can form a baseline. They never add team meters.
 
-Leave `start` and `end` as `null` until the dates are set. The coach's full workout list was not in the original brief, so the file ships with **4x10 min** only. Add the rest in the admin page or in the `workouts` array. Nothing is deleted when you add one.
+Leave `start` and `end` as `null` until the dates are set. Progress follows the workout type on each logged session. There is no separate coach workout list.
 
 ## Teams, roster numbers, weights
 
@@ -43,23 +43,26 @@ Challenge points are not computed from anything in this app. Enter them on the a
 
 ## Progress
 
-For each coach workout type:
+For each logged workout type:
 
-- Baseline is the coach-entered split when one exists. Otherwise it is the average of the first two accepted RowErg sessions of that type **before the window**. The all-time view uses the first two sessions overall.
+- Baseline is the average of the first two accepted RowErg sessions of that type **before the window**. The all-time view uses the first two sessions overall. A stored coach baseline still overrides those sessions if one was saved earlier.
 - Recent pace is the average split of the last three accepted RowErg sessions of that type in the view you are looking at. If interval splits were entered, their average is used instead of the single average split.
 - Improvement is the percent change versus baseline. Faster is positive. It is capped, then mapped onto 0–100, and a 0% change scores 50 so a flat pace is not a zero.
-- Consistency is the share of the coach's workout types completed at least once in that view.
-- The rower score is 70% pace and 30% consistency, and only rowers with at least one comparable workout are averaged into the team.
+- The rower score is that pace score. Only rowers with at least one comparable workout are averaged into the team.
 
-Two slow pieces before the window can soften a self-logged baseline, and those pieces do not add team meters. The cap limits how much that is worth, a coach baseline replaces it, and a baseline far slower than the rower's 2k split is flagged for admin. Someone with no coach baseline and no 2k on file can still move the baseline, up to the cap.
+Two slow pieces before the window can soften a self-logged baseline, and those pieces do not add team meters. The cap limits how much that is worth, and a baseline far slower than the rower's 2k split is flagged for admin. Someone with no 2k on file can still move the baseline, up to the cap.
 
 Personal goals (weekly meters, a target split, workouts per week) are private to that rower and admins. They are not part of the team score and they ignore the window. The older 2k pacing goals are unchanged.
 
 ## Accounts
 
-New accounts pick an unclaimed roster name. The name leaves the dropdown as soon as it is claimed. The account cannot log sessions until an admin approves the claim. That is what stops a teammate with a `@sandiego.edu` address from taking someone else's name; a shared signup code would not. Admins can release a claim or reassign it to an existing account.
+New accounts pick an unclaimed roster name. The name leaves the dropdown as soon as the account is created, and the account can log immediately. Admins can release a name or reassign it to an existing account.
 
-Existing accounts stay approved and unlinked until an admin attaches them, or until that person submits a claim (submitting pauses logging until approval). Coxswains are on the roster and can have no erg rows; averages skip them, and the rest of the app does not error.
+Accounts that are not linked yet stay off the team standings until an admin attaches them. Coxswains are on the roster and can have no erg rows; averages skip them, and the rest of the app does not error.
+
+## WhatsApp login
+
+The scraper prints a QR code in the terminal and also writes it for the admin page at `/admin/whatsapp`. On the server, install dependencies in `wa_scraper` (`npm install`) and run `npm start`. Open WA Login while logged in as an admin, then scan the code from WhatsApp → Linked devices. The page says when the scraper is connected, and when it has stopped reporting.
 
 ## What counts
 

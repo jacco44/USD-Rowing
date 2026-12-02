@@ -23,7 +23,7 @@
   </p>
   <p><a href="{{ url_for('my_rowing', scope=break_card.scope) }}">Open your rower page</a></p>
   {% else %}
-  <p>This account is not linked to a roster name yet, so these sessions are not on a team. <a href="{{ url_for('claim_roster') }}">Claim your name</a> or ask an admin to link it.</p>
+  <p>This account is not linked to a roster name yet, so these sessions are not on a team. An admin can attach the name from Competition.</p>
   {% endif %}
   <p class="page-sub">SkiErg and BikeErg sessions are stored and do not count. The window changes team standings only.</p>
 </section>
