@@ -56,7 +56,7 @@ Personal goals (weekly meters, a target split, workouts per week) are private to
 
 ## Accounts
 
-New accounts pick an unclaimed roster name. The name leaves the dropdown as soon as the account is created, and the account can log immediately. Admins can release a name or reassign it to an existing account.
+New accounts pick an unclaimed roster name. The name leaves the dropdown as soon as the account is created, and the account can log immediately. Jack Conley, Jack Roach, and any coxswain who registers are admins as soon as that link is saved. An email in the `ADMIN_EMAILS` environment variable is an admin too. Admins can release a name or reassign it to an existing account.
 
 Accounts that are not linked yet stay off the team standings until an admin attaches them. Coxswains are on the roster and can have no erg rows; averages skip them, and the rest of the app does not error.
 

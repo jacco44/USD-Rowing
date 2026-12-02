@@ -12,7 +12,7 @@ from functools import wraps
 from pathlib import Path
 
 import mysql.connector
-from flask import Flask, flash, redirect, render_template, request, send_file, session, url_for
+from flask import Flask, flash, g, redirect, render_template, request, send_file, session, url_for
 from werkzeug.security import check_password_hash, generate_password_hash
 
 import ocr_processor
@@ -212,19 +212,58 @@ def login_required(view):
     return wrapped
 
 
-# Admin access: if ADMIN_EMAILS env var is set (comma-separated), only those
-# accounts can reach /admin/*. If the variable is empty, any logged-in user
-# can access admin (suitable for a small trusted team).
+# Admin access: an email listed in ADMIN_EMAILS, the Jack Conley or Jack Roach
+# roster account, or any coxswain who has registered and been linked.
 _ADMIN_EMAILS: set[str] = {
     e.strip().lower()
     for e in os.environ.get("ADMIN_EMAILS", "").split(",")
     if e.strip()
 }
+_ROSTER_ADMIN_NAMES = frozenset({"jack conley", "jack roach"})
+
+
+def roster_name_is_admin(full_name: str | None, is_coxswain) -> bool:
+    if is_coxswain:
+        return True
+    return (full_name or "").strip().lower() in _ROSTER_ADMIN_NAMES
+
+
+def _roster_grants_admin(username: str) -> bool:
+    cached = getattr(g, "_roster_admin", None)
+    if cached is not None:
+        return cached
+    granted = False
+    conn = get_db_connection()
+    if conn is not None:
+        try:
+            cur = conn.cursor(dictionary=True)
+            cur.execute(
+                """
+                SELECT r.full_name, r.is_coxswain
+                FROM rowing_users u
+                JOIN roster r ON r.id = u.roster_id AND r.claimed_by = u.username
+                WHERE u.username = %s
+                """,
+                (username,),
+            )
+            row = cur.fetchone()
+            cur.close()
+            granted = bool(row and roster_name_is_admin(row.get("full_name"), row.get("is_coxswain")))
+        except mysql.connector.Error:
+            granted = False
+        finally:
+            conn.close()
+    g._roster_admin = granted
+    return granted
 
 
 def is_admin() -> bool:
     user = session.get("user", "")
-    return bool(user and (not _ADMIN_EMAILS or user.lower() in _ADMIN_EMAILS))
+    if not user:
+        return False
+    if user.lower() in _ADMIN_EMAILS:
+        return True
+    return _roster_grants_admin(user)
 
 
 def admin_required(view):
@@ -738,7 +777,10 @@ def register():
                 ), 409
             conn.commit()
             session["user"] = email_norm
-            flash("Account created and linked to your roster name.", "success")
+            if roster_name_is_admin(roster_row.get("full_name"), roster_row.get("is_coxswain")):
+                flash("Account created, linked to your roster name, and set as an admin.", "success")
+            else:
+                flash("Account created and linked to your roster name.", "success")
             return redirect(url_for("dashboard"))
         except mysql.connector.Error as err:
             conn.rollback()
