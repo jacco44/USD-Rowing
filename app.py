@@ -487,24 +487,45 @@ def _whatsapp_link_status() -> dict:
             age = None
     fresh = age is not None and age <= _SCRAPER_HEARTBEAT_SECONDS
     info["connected"] = info["status"] == "ready" and fresh
+    reported = str(loaded.get("message") or "").strip()
+    info["needs_login"] = info["status"] in ("auth_failure", "disconnected", "qr", "qr_error")
     if info["status"] == "ready" and not fresh:
         info["message"] = "The scraper stopped reporting."
     elif info["status"] == "ready":
         info["message"] = "WhatsApp is connected."
-    elif info["status"] in ("starting", "authenticated", "qr"):
-        info["message"] = "WhatsApp is still connecting."
+    elif info["status"] in ("starting", "authenticated"):
+        info["message"] = reported or "WhatsApp is still connecting."
+    elif info["needs_login"]:
+        info["message"] = reported or (
+            "WhatsApp needs a new login. An admin can sign in again from WA Login, "
+            "or run npm run reauth inside wa_scraper."
+        )
     else:
         info["message"] = "WhatsApp is not connected."
     return info
+
+
+def _public_scan_note(note: str) -> str:
+    text = (note or "").strip()
+    if "detached Frame" in text:
+        return (
+            "The WhatsApp browser tab had already closed, so that attempt never read the chat. "
+            "Restart the scraper once so it can open a new process. If WhatsApp then asks for a login, "
+            "sign in again from WA Login or run npm run reauth inside wa_scraper."
+        )
+    return text
 
 
 def _private_scan_state(row, link: dict | None = None) -> dict:
     """Plain-language status a logged-in athlete can read without reloading."""
     link = link or _whatsapp_link_status()
     connected = bool(link.get("connected"))
-    if connected:
+    needs_login = bool(link.get("needs_login"))
+    if needs_login:
+        lead = link.get("message") or "WhatsApp needs a new login."
+    elif connected:
         lead = "WhatsApp is connected. Requesting a scan starts it immediately."
-    elif link.get("status") in ("starting", "authenticated", "qr"):
+    elif link.get("status") in ("starting", "authenticated"):
         lead = (
             "WhatsApp is still connecting. A request you submit stays queued "
             "and starts on its own as soon as that finishes."
@@ -553,17 +574,18 @@ def _private_scan_state(row, link: dict | None = None) -> dict:
             when = _ago(row.get("finished_seconds")) or "just now"
             detail = f"Finished {when}. Saved {images}."
             if note:
-                detail += f" {note}"
+                detail += f" {_public_scan_note(note)}"
             detail += " Detected splits show up under My scans once each image is read."
             show_scans_link = True
         else:
             when = _ago(row.get("finished_seconds")) or _ago(age) or "recently"
             detail = f"Could not finish ({when})."
             if note:
-                detail += f" {note}"
+                detail += f" {_public_scan_note(note)}"
 
     return {
         "connected": connected,
+        "needs_login": needs_login,
         "busy": busy,
         "lead": lead,
         "detail": detail,
@@ -2866,6 +2888,27 @@ def admin_whatsapp():
             stale = False
     has_qr = _WA_QR.is_file() and status.get("status") == "qr"
     return render_template("admin_whatsapp.html", wa=status, stale=stale, has_qr=has_qr)
+
+
+@app.route("/admin/whatsapp/reauth", methods=["POST"])
+@admin_required
+def admin_whatsapp_reauth():
+    """Ask the running scraper to drop its saved login and show a new QR code."""
+    try:
+        (_WA_DIR / "reauth.request").write_text(
+            datetime.now(timezone.utc).isoformat(),
+            encoding="utf-8",
+        )
+        flash(
+            "The scraper was asked to sign in again. A new code shows here when it restarts. "
+            "That login is kept for later scrapers until WhatsApp rejects it. "
+            "If no code appears, restart the scraper once and try again.",
+            "info",
+        )
+    except OSError as err:
+        print(f"WhatsApp reauth request failed: {err}")
+        flash("Could not ask the scraper to sign in again.", "error")
+    return redirect(url_for("admin_whatsapp"))
 
 
 @app.route("/admin/whatsapp/qr.png")

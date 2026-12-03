@@ -21,6 +21,10 @@ const RUN_OCR_SCRIPT = path.join(PROJECT_ROOT, 'run_ocr.py');
 const LOG_FILE = path.join(__dirname, 'scraper.log');
 const LOGIN_STATUS_PATH = path.join(__dirname, 'wa_login.json');
 const LOGIN_QR_PATH = path.join(__dirname, 'wa_login.png');
+const REAUTH_REQUEST = path.join(__dirname, 'reauth.request');
+const RESTART_STAMP = path.join(__dirname, '.restart_stamp');
+const SESSION_DIR = path.join(__dirname, '.wwebjs_auth', 'session-usdrowing-wa-scraper');
+const AUTH_LOGIN_MESSAGE = 'WhatsApp rejected the saved login. Sign in again from WA Login, or run npm run reauth inside wa_scraper. A new login is kept until WhatsApp rejects it.';
 let _loginState = 'starting';
 let _loginMessage = 'Scraper is starting. The login code appears on the WA Login page when WhatsApp asks for one.';
 
@@ -32,6 +36,7 @@ function writeLoginStatus(status, message) {
       status: _loginState,
       message: _loginMessage,
       updated: new Date().toISOString(),
+      pid: process.pid,
     }));
   } catch (err) {
     log('ERROR', 'Could not write WhatsApp login status:', err.message);
@@ -145,56 +150,58 @@ const client = new Client({
 
 // ── Event handlers ──────────────────────────────────────────────────────────
 client.on('qr', (qr) => {
-  log('INFO', 'Scan this QR code with your WhatsApp phone (also shown at /admin/whatsapp):');
+  log('ERROR', 'WhatsApp needs a new login. The QR code is in the log below and on the WA Login page.');
   qrcode.generate(qr, { small: true });
   try {
     const QRCode = require('qrcode');
     QRCode.toFile(LOGIN_QR_PATH, qr, { width: 360, margin: 1 })
       .then(() => {
-        writeLoginStatus('qr', 'Scan the code on the WA Login page. On the phone, open WhatsApp, then Linked devices, then Link a device.');
+        writeLoginStatus('qr', 'WhatsApp needs a new login. On the phone, open WhatsApp, then Linked devices, then Link a device, and scan the code on the WA Login page.');
       })
       .catch((err) => {
-        log('ERROR', 'Could not write QR image:', err.message);
+        log('ERROR', 'WhatsApp authentication failed: could not write the QR image:', err.message);
         writeLoginStatus('qr_error', 'WhatsApp asked for a login, but the QR image could not be written.');
       });
   } catch (err) {
-    log('ERROR', 'QR image module missing:', err.message);
+    log('ERROR', 'WhatsApp authentication failed: QR image module missing:', err.message);
     writeLoginStatus('qr_error', 'WhatsApp asked for a login. On the server, run npm install inside wa_scraper, then restart the scraper.');
   }
 });
 
 client.on('authenticated', () => {
-  log('INFO', 'Session authenticated');
+  log('INFO', 'Saved WhatsApp login accepted. It will be reused until WhatsApp rejects it.');
   clearLoginQr();
   writeLoginStatus('authenticated', 'Phone confirmed. Waiting for the scraper to finish connecting.');
 });
 
 client.on('auth_failure', (msg) => {
-  log('ERROR', 'Auth failure:', msg);
+  const detail = msg ? String(msg) : 'session rejected';
+  log('ERROR', 'WhatsApp authentication failed:', detail);
+  log('ERROR', AUTH_LOGIN_MESSAGE);
   clearLoginQr();
-  writeLoginStatus('auth_failure', 'WhatsApp rejected the login. Restart the scraper and scan the new code on the WA Login page.');
+  if (_replacing) return;
+  writeLoginStatus('auth_failure', AUTH_LOGIN_MESSAGE);
 });
 
 client.on('disconnected', (reason) => {
-  log('WARN', 'Client disconnected:', reason);
+  const detail = reason ? String(reason) : 'disconnected';
+  log('ERROR', 'WhatsApp session ended:', detail);
   clearLoginQr();
-  writeLoginStatus('disconnected', 'WhatsApp disconnected. Restart the scraper and scan the new code on the WA Login page.');
+  if (_replacing) return;
+  writeLoginStatus('disconnected', AUTH_LOGIN_MESSAGE);
+  replaceScraperProcess(`WhatsApp session ended (${detail})`).catch((err) => {
+    log('ERROR', 'Could not start a new scraper process:', err && err.message ? err.message : String(err));
+  });
 });
 
 let _readyTimer = null;
-let _restoreReady = false;
-let _reviving = null;
-let _reviveNotBefore = 0;
+let _replacing = false;
+let _restartNotBefore = 0;
 
 client.on('ready', async () => {
   if (_readyTimer) clearTimeout(_readyTimer);
   clearLoginQr();
   writeLoginStatus('ready', 'WhatsApp is connected. The scraper is watching the workouts group.');
-  if (_restoreReady) {
-    _restoreReady = false;
-    log('INFO', 'WhatsApp page restored');
-    return;
-  }
   log('INFO', `Client ready — watching group "${GROUP_NAME}"`);
   if (INITIAL_LIMIT > 0) {
     await scrapeRecent().catch((e) => log('ERROR', 'Initial scrape failed:', e && e.stack ? e.stack : String(e)));
@@ -311,10 +318,10 @@ async function saveMedia(msg) {
   await saveDownloadedImage(image, libraryMedia);
 }
 
-// ── Page recovery ───────────────────────────────────────────────────────────
-// Puppeteer keeps the old main frame after WhatsApp Web reloads or the tab
-// target is swapped. page.evaluate then throws "Attempted to use detached
-// Frame '<id>'" immediately, and the id never changes until the page is replaced.
+// ── Process replacement ─────────────────────────────────────────────────────
+// A detached Puppeteer frame stays on client.pupPage for the life of this
+// process. Reusing it throws the same frame id forever, so a dead tab starts
+// a new Node process instead of calling into that frame again.
 function pageUsable(page) {
   if (!page) return false;
   try {
@@ -331,167 +338,121 @@ function isDetachedFrameError(err) {
   return /detached Frame|Execution context was destroyed|Target closed|Session closed/i.test(message);
 }
 
-function cachedWhatsAppHtml() {
-  if (client.currentIndexHtml) return client.currentIndexHtml;
-  const options = client.options || {};
-  const cache = options.webVersionCache || {};
-  if (!options.webVersion || cache.type === 'none') return '';
-  const dir = cache.path || path.join(process.cwd(), '.wwebjs_cache');
-  try {
-    return fs.readFileSync(path.join(dir, `${options.webVersion}.html`), 'utf8');
-  } catch (err) {
-    return '';
-  }
-}
-
-async function pinCachedWhatsApp(page, html) {
-  if (!html) return;
-  const documentUrl = 'https://web.whatsapp.com/';
-  await page.setRequestInterception(true);
-  page.on('request', (req) => {
-    const answer = req.url() === documentUrl
-      ? req.respond({ status: 200, contentType: 'text/html', body: html })
-      : req.continue();
-    Promise.resolve(answer).catch((err) => {
-      log('WARN', 'WhatsApp request intercept failed:', err && err.message ? err.message : String(err));
-    });
+function spawnReplacement() {
+  const child = spawn(process.execPath, [path.join(__dirname, 'index.js')], {
+    cwd: __dirname,
+    detached: true,
+    stdio: 'ignore',
+    env: process.env,
+    windowsHide: true,
   });
+  child.unref();
+  log('INFO', `New scraper process started (pid ${child.pid})`);
 }
 
-async function openFreshWhatsAppPage(browser, pages) {
-  const blank = pages.find((candidate) => {
-    if (!pageUsable(candidate)) return false;
-    const url = String(candidate.url() || '');
-    return url === '' || url === 'about:blank';
-  });
-  const page = blank || await browser.newPage();
-  const userAgent = client.options && client.options.userAgent;
-  if (userAgent) await page.setUserAgent(userAgent);
-  if (client.options && client.options.bypassCSP) await page.setBypassCSP(true);
-  await pinCachedWhatsApp(page, cachedWhatsAppHtml());
-  client.pupPage = page;
-  log('WARN', 'WhatsApp page was detached. Opening web.whatsapp.com again.');
-  writeLoginStatus('authenticated', 'The WhatsApp page was reloaded. Waiting for it to finish loading.');
-  await page.goto('https://web.whatsapp.com/', {
-    waitUntil: 'domcontentloaded',
-    timeout: 90000,
-    referer: 'https://whatsapp.com/',
-  });
-  for (const candidate of pages) {
-    if (candidate === page || pageUsable(candidate)) continue;
-    try { await candidate.close(); } catch (err) { /* the old tab is already gone */ }
-  }
-  return page;
-}
-
-async function bindWhatsAppPage(page) {
-  client.pupPage = page;
-  let hasLibrary = false;
-  try {
-    hasLibrary = await page.evaluate(() => typeof window.WWebJS !== 'undefined');
-  } catch (err) {
-    hasLibrary = false;
-  }
-  if (!hasLibrary) {
-    _restoreReady = true;
-    try {
-      await client.inject();
-    } catch (err) {
-      if (isDetachedFrameError(err)) throw err;
-      const message = String((err && err.message) || err);
-      log('WARN', 'WhatsApp reinject failed:', message);
-      if (/auth timeout|ready timeout/i.test(message)) {
-        throw new Error('WhatsApp did not finish loading. Restart the scraper and scan the login code if it asks.');
-      }
-    }
-    const synced = await page.evaluate(() => {
-      try {
-        return !!window.require('WAWebSocketModel').Socket.hasSynced;
-      } catch (err) {
-        return false;
-      }
-    }).catch(() => false);
-    if (synced) {
-      await page.evaluate(() => {
-        if (typeof window.onAppStateHasSyncedEvent === 'function') {
-          return window.onAppStateHasSyncedEvent();
-        }
-      }).catch((err) => {
-        log('WARN', 'WhatsApp sync hook failed:', err && err.message ? err.message : String(err));
-      });
-    }
-  }
-  try {
-    await page.waitForFunction(() => {
-      try {
-        return !!(window.require && window.require('WAWebCollections'));
-      } catch (err) {
-        return false;
-      }
-    }, { timeout: 45000 });
-  } catch (err) {
-    if (isDetachedFrameError(err)) throw err;
-    const state = await page.evaluate(() => {
-      try { return String(window.require('WAWebSocketModel').Socket.state || ''); }
-      catch (inner) { return ''; }
-    }).catch(() => '');
-    if (state === 'UNPAIRED' || state === 'UNPAIRED_IDLE' || state === 'PAIRING') {
-      throw new Error('WhatsApp needs a login. Scan the code on the WA Login page, then run the scan again.');
-    }
-    throw new Error('WhatsApp did not finish loading. Restart the scraper and scan the login code if it asks.');
-  }
-  if (!pageUsable(page)) {
-    throw new Error('WhatsApp page is still detached after reload.');
-  }
-  client.pupPage = page;
-  writeLoginStatus('ready', 'WhatsApp is connected. The scraper is watching the workouts group.');
-  return page;
-}
-
-async function reviveWhatsAppPageOnce() {
+async function stopBrowser() {
   const browser = client.pupBrowser;
-  if (!browser || !browser.connected) {
-    throw new Error('WhatsApp browser is disconnected. Restart the scraper and scan the login code if it asks.');
-  }
-  let pages = [];
+  const proc = browser && typeof browser.process === 'function' ? browser.process() : null;
+  const pid = proc && proc.pid;
   try {
-    pages = await browser.pages();
+    if (browser && browser.connected) {
+      await Promise.race([
+        browser.close(),
+        new Promise((resolve) => setTimeout(resolve, 4000)),
+      ]);
+    }
   } catch (err) {
-    throw new Error('WhatsApp browser is disconnected. Restart the scraper and scan the login code if it asks.');
+    log('WARN', 'Could not close the WhatsApp browser:', err && err.message ? err.message : String(err));
   }
-  let page = pages.find((candidate) => {
-    return pageUsable(candidate) && String(candidate.url() || '').includes('web.whatsapp.com');
-  });
-  if (!page) {
-    page = await openFreshWhatsAppPage(browser, pages);
-  } else if (page !== client.pupPage) {
-    log('WARN', 'WhatsApp page was detached. Using the open tab.');
-  }
+  if (!pid) return;
   try {
-    return await bindWhatsAppPage(page);
+    if (process.platform === 'win32') {
+      spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    } else {
+      process.kill(pid, 'SIGKILL');
+    }
+  } catch (err) { /* the browser was already gone */ }
+  await new Promise((resolve) => setTimeout(resolve, 500));
+}
+
+async function requeueRunningScans() {
+  try {
+    await ensurePrivateScanTable();
+    const db = getPool();
+    const [result] = await db.execute(
+      `UPDATE private_scan_requests
+       SET status = 'queued', note = NULL, finished_at = NULL
+       WHERE status = 'running'`
+    );
+    if (result.affectedRows) {
+      log('INFO', `Put ${result.affectedRows} scan(s) back in the queue for the new process`);
+    }
   } catch (err) {
-    if (!isDetachedFrameError(err)) throw err;
-    log('WARN', 'Recovered WhatsApp tab detached immediately. Opening a new one.');
-    return bindWhatsAppPage(await openFreshWhatsAppPage(browser, await browser.pages()));
+    log('WARN', 'Could not requeue the scan:', err && err.message ? err.message : String(err));
   }
 }
 
-function reviveWhatsAppPage() {
-  if (!_reviving) {
-    _reviving = reviveWhatsAppPageOnce().finally(() => { _reviving = null; });
+async function removeSessionDir() {
+  await fs.promises.rm(SESSION_DIR, { recursive: true, force: true, maxRetries: 3 });
+  log('INFO', 'Removed the saved WhatsApp session. The next login is kept until WhatsApp rejects it.');
+}
+
+async function replaceScraperProcess(reason, options = {}) {
+  if (_replacing) return new Promise(() => {});
+  const now = Date.now();
+  let last = 0;
+  try { last = Number(fs.readFileSync(RESTART_STAMP, 'utf8')) || 0; } catch (err) { last = 0; }
+  if (!options.force && now - last < 45000) {
+    log('ERROR', `Not starting another process yet. ${AUTH_LOGIN_MESSAGE}`);
+    writeLoginStatus('auth_failure', AUTH_LOGIN_MESSAGE);
+    return false;
   }
-  return _reviving;
+  _replacing = true;
+  log('ERROR', `Starting a new scraper process because ${reason}`);
+  writeLoginStatus(
+    'starting',
+    options.dropSession
+      ? 'Clearing the saved WhatsApp login. A new code will show on WA Login.'
+      : 'The scraper is starting a new process. A saved login is reused until WhatsApp rejects it.'
+  );
+  try { fs.writeFileSync(RESTART_STAMP, String(now)); } catch (err) { /* the next start can still proceed */ }
+  await requeueRunningScans();
+  await stopBrowser();
+  if (options.dropSession) {
+    try {
+      await removeSessionDir();
+    } catch (err) {
+      log('ERROR', 'Could not remove the saved WhatsApp session:', err && err.message ? err.message : String(err));
+      writeLoginStatus('auth_failure', 'Could not remove the saved WhatsApp session. Stop the scraper and run npm run reauth inside wa_scraper.');
+      _replacing = false;
+      return false;
+    }
+  }
+  spawnReplacement();
+  process.exit(0);
+}
+
+function beginReauth() {
+  try { fs.unlinkSync(REAUTH_REQUEST); } catch (err) { /* already taken */ }
+  log('ERROR', 'Re-authentication requested. The saved WhatsApp login will be removed and a new code will show on WA Login.');
+  return replaceScraperProcess('a new WhatsApp login was requested', { force: true, dropSession: true });
 }
 
 async function withWhatsAppPage(run) {
-  let page = pageUsable(client.pupPage) ? client.pupPage : await reviveWhatsAppPage();
+  if (_replacing) return new Promise(() => {});
+  if (!pageUsable(client.pupPage)) {
+    const replaced = await replaceScraperProcess('the WhatsApp tab frame is detached');
+    if (!replaced) throw new Error(AUTH_LOGIN_MESSAGE);
+    return new Promise(() => {});
+  }
   try {
-    return await run(page);
+    return await run(client.pupPage);
   } catch (err) {
     if (!isDetachedFrameError(err)) throw err;
-    log('WARN', 'WhatsApp frame detached during use. Opening the page again.');
-    page = await reviveWhatsAppPage();
-    return await run(page);
+    log('ERROR', `Refusing detached WhatsApp frame. ${err.message}`);
+    const replaced = await replaceScraperProcess(err.message);
+    if (!replaced) throw new Error(AUTH_LOGIN_MESSAGE);
+    return new Promise(() => {});
   }
 }
 
@@ -922,9 +883,15 @@ async function runPrivateScan(job) {
     await finishPrivateScan(job.id, 'done', saved, note);
     log('INFO', `Private scan #${job.id} done: ${note}`);
   } catch (err) {
+    if (_replacing) return;
     const message = String((err && err.message) || err).slice(0, 500);
-    await finishPrivateScan(job.id, 'error', 0, message);
-    log('ERROR', `Private scan #${job.id} failed:`, message);
+    if (isDetachedFrameError(err)) {
+      log('ERROR', `Private scan #${job.id} hit a detached WhatsApp frame. Starting a new process instead of reusing it.`);
+      const replaced = await replaceScraperProcess(message);
+      if (replaced) return;
+    }
+    await finishPrivateScan(job.id, 'error', 0, isDetachedFrameError(err) ? AUTH_LOGIN_MESSAGE : message);
+    log('ERROR', `Private scan #${job.id} failed:`, isDetachedFrameError(err) ? AUTH_LOGIN_MESSAGE : message);
   }
 }
 
@@ -951,20 +918,15 @@ function armPrivateScanWatcher() {
 }
 
 async function pollPrivateScans() {
-  if (_privateBusy || !client.pupBrowser) return;
+  if (_privateBusy || _replacing || !client.pupBrowser) return;
+  if (!pageUsable(client.pupPage)) {
+    if (Date.now() < _restartNotBefore) return;
+    const replaced = await replaceScraperProcess('the WhatsApp tab frame is detached');
+    if (!replaced) _restartNotBefore = Date.now() + 20000;
+    return;
+  }
   _privateBusy = true;
   try {
-    if (!pageUsable(client.pupPage)) {
-      if (Date.now() < _reviveNotBefore) return;
-      try {
-        await reviveWhatsAppPage();
-      } catch (err) {
-        _reviveNotBefore = Date.now() + 20000;
-        log('WARN', 'WhatsApp page recovery failed:', String((err && err.message) || err));
-        return;
-      }
-    }
-    if (!pageUsable(client.pupPage)) return;
     await ensurePrivateScanTable();
     const db = getPool();
     const [rows] = await db.execute(
@@ -992,7 +954,7 @@ async function pollPrivateScans() {
 // ── Start ───────────────────────────────────────────────────────────────────
 writeLoginStatus('starting', 'Scraper is starting. If WhatsApp needs a login, the code will show on the WA Login page.');
 setInterval(() => writeLoginStatus(_loginState), 60000);
-log('INFO', `Starting WhatsApp scraper for group "${GROUP_NAME}"`);
+log('INFO', `Starting WhatsApp scraper for group "${GROUP_NAME}" (pid ${process.pid})`);
 log('INFO', `Media directory: ${MEDIA_DIR}`);
 log('INFO', `Automatic OCR: ${AUTO_OCR ? 'on' : 'off'} (${PYTHON_BIN} ${RUN_OCR_SCRIPT})`);
 if (process.env.SCAN_ONCE === '1') {
@@ -1001,4 +963,27 @@ if (process.env.SCAN_ONCE === '1') {
     process.exit(2);
   }, 300000);
 }
-client.initialize();
+if (fs.existsSync(REAUTH_REQUEST)) {
+  try { fs.unlinkSync(REAUTH_REQUEST); } catch (err) { /* already taken */ }
+  log('ERROR', 'Re-authentication requested. Removing the saved WhatsApp session before startup.');
+  try {
+    fs.rmSync(SESSION_DIR, { recursive: true, force: true });
+    log('INFO', 'Removed the saved WhatsApp session. The next login is kept until WhatsApp rejects it.');
+    writeLoginStatus('starting', 'Clearing the saved WhatsApp login. A new code will show on WA Login.');
+  } catch (err) {
+    log('ERROR', 'Could not remove the saved WhatsApp session:', err.message);
+    writeLoginStatus('auth_failure', 'Could not remove the saved WhatsApp session. Stop the scraper and run npm run reauth inside wa_scraper.');
+  }
+}
+setInterval(() => {
+  if (_replacing || !fs.existsSync(REAUTH_REQUEST)) return;
+  beginReauth().catch((err) => {
+    log('ERROR', 'Re-authentication failed:', err && err.message ? err.message : String(err));
+  });
+}, 2000);
+client.initialize().catch((err) => {
+  const message = err && err.message ? err.message : String(err);
+  log('ERROR', 'WhatsApp browser failed to start:', message);
+  log('ERROR', AUTH_LOGIN_MESSAGE);
+  writeLoginStatus('auth_failure', AUTH_LOGIN_MESSAGE);
+});

@@ -10,6 +10,14 @@
     <a href="{{ url_for('my_scans_list') }}">Review what was read</a>
   </p>
   {% endif %}
+  {% if is_admin %}
+  <form id="private-scan-reauth" method="post" action="{{ url_for('admin_whatsapp_reauth') }}" style="margin-top:0.85rem"{% if not scan_state.needs_login %} hidden{% endif %}>
+    <button type="submit" class="btn-primary">Sign in to WhatsApp again</button>
+    <p style="font-size:0.78rem;color:var(--text-muted);margin:0.45rem 0 0;line-height:1.45">
+      Drops the saved login and shows a new code on WA Login. That login is kept for later scrapers until WhatsApp rejects it.
+    </p>
+  </form>
+  {% endif %}
 </div>
 <script>
   (function () {
@@ -29,6 +37,8 @@
         if (data.kind) detail.setAttribute('data-kind', data.kind);
       }
       if (link) link.hidden = !data.show_scans_link;
+      var reauth = document.getElementById('private-scan-reauth');
+      if (reauth) reauth.hidden = !data.needs_login;
       if (button) button.disabled = !!data.busy;
     }
     function tick() {
