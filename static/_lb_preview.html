@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Leaderboard preview</title>
+  <link rel="stylesheet" href="css/style.css">
+  <link rel="stylesheet" href="css/tracker.css">
+</head>
+<body class="app-shell">
+  <div class="app-bg" aria-hidden="true"></div>
+  <main class="app-main">
+    <div class="page-head">
+      <h1 class="page-title">Individual leaderboard</h1>
+      <p class="page-sub">RowErg meters only. Open a rower for recent workouts and splits.</p>
+    </div>
+    <div class="panel glass lb-board">
+      <div class="lb-head">
+        <span class="lb-chevron" aria-hidden="true"></span>
+        <span>Rower</span>
+        <span class="lb-team">Team</span>
+        <span class="lb-stat">Meters</span>
+        <span class="lb-stat">Workouts</span>
+        <span class="lb-stat">Progress</span>
+      </div>
+      <details class="lb-person" open>
+        <summary>
+          <span class="lb-chevron" aria-hidden="true"></span>
+          <span class="lb-name"><a href="#">Adriano Casamento</a></span>
+          <span class="lb-meta">
+            <span class="lb-team">1</span>
+            <span class="lb-stat lb-meters">12,450</span>
+            <span class="lb-stat lb-workouts">4</span>
+            <span class="lb-stat lb-progress">62.4</span>
+          </span>
+        </summary>
+        <div class="lb-detail">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Workout</th>
+                <th>Split</th>
+                <th class="lb-stat">Meters</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>2026-11-30</td>
+                <td>2x7500m <span class="not-counted">SkiErg</span></td>
+                <td>1:56.4</td>
+                <td class="lb-stat">15,000</td>
+              </tr>
+              <tr>
+                <td>2026-11-28</td>
+                <td>3x5000m</td>
+                <td>—</td>
+                <td class="lb-stat">15,000</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </details>
+      <details class="lb-person" id="empty-row">
+        <summary>
+          <span class="lb-chevron" aria-hidden="true"></span>
+          <span class="lb-name"><a href="#">Aiden Domingo</a> <span class="comp-pill">cox</span></span>
+          <span class="lb-meta">
+            <span class="lb-team">2</span>
+            <span class="lb-stat lb-meters">0</span>
+            <span class="lb-stat lb-workouts">0</span>
+            <span class="lb-stat lb-progress"><span class="lb-missing" title="Not enough pace data">—</span></span>
+          </span>
+        </summary>
+        <div class="lb-detail">
+          <p class="lb-empty-note">No sessions in this view yet.</p>
+        </div>
+      </details>
+      <details class="lb-person">
+        <summary>
+          <span class="lb-chevron" aria-hidden="true"></span>
+          <span class="lb-name"><a href="#">Christopher Worthington</a></span>
+          <span class="lb-meta">
+            <span class="lb-team">6</span>
+            <span class="lb-stat lb-meters">0</span>
+            <span class="lb-stat lb-workouts">0</span>
+            <span class="lb-stat lb-progress"><span class="lb-missing" title="Not enough pace data">—</span></span>
+          </span>
+        </summary>
+        <div class="lb-detail">
+          <p class="lb-empty-note">No sessions in this view yet.</p>
+        </div>
+      </details>
+    </div>
+    <p class="page-sub">Progress shows — until a rower has a baseline and a later session of the same workout.</p>
+  </main>
+</body>
+</html>

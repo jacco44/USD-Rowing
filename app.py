@@ -12,7 +12,7 @@ from functools import wraps
 from pathlib import Path
 
 import mysql.connector
-from flask import Flask, flash, g, redirect, render_template, request, send_file, session, url_for
+from flask import Flask, flash, g, jsonify, redirect, render_template, request, send_file, session, url_for
 from werkzeug.security import check_password_hash, generate_password_hash
 
 import ocr_processor
@@ -92,8 +92,11 @@ def _auto_ocr_loop() -> None:
             continue
         try:
             result = ocr_processor.process_all_pending()
-            if result["processed"]:
-                print(f"Auto OCR: processed {result['processed']} scan(s)")
+            if result["processed"] or result.get("linked"):
+                print(
+                    f"Auto OCR: processed {result['processed']} scan(s), "
+                    f"linked {result.get('linked', 0)} to accounts"
+                )
         except Exception as err:  # noqa: BLE001
             print(f"Auto OCR error: {err}")
 
@@ -367,6 +370,10 @@ def _display_name(username: str) -> str:
     return username.split("@")[0] if "@" in username else username
 
 
+_PRIVATE_SCAN_ACTIVE_SECONDS = 45 * 60
+_SCRAPER_HEARTBEAT_SECONDS = 150
+
+
 def _ensure_private_scan_table(conn) -> None:
     """Queue of per-athlete WhatsApp imports. The scraper claims these rows."""
     cur = conn.cursor()
@@ -381,11 +388,21 @@ def _ensure_private_scan_table(conn) -> None:
             saved_count INT NOT NULL DEFAULT 0,
             note VARCHAR(500) NULL,
             created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            started_at DATETIME NULL,
             finished_at DATETIME NULL
         )
         """
     )
     conn.commit()
+    try:
+        cur.execute(
+            "ALTER TABLE private_scan_requests ADD COLUMN started_at DATETIME NULL"
+        )
+        conn.commit()
+    except mysql.connector.Error as err:
+        if getattr(err, "errno", None) != 1060:
+            raise
+        conn.rollback()
     cur.close()
 
 
@@ -394,7 +411,10 @@ def _latest_private_scan(conn, username: str):
     cur = conn.cursor(dictionary=True)
     cur.execute(
         """
-        SELECT id, phone, weeks, status, saved_count, note, created_at, finished_at
+        SELECT id, phone, weeks, status, saved_count, note, created_at, started_at, finished_at,
+               TIMESTAMPDIFF(SECOND, created_at, NOW()) AS age_seconds,
+               TIMESTAMPDIFF(SECOND, started_at, NOW()) AS running_seconds,
+               TIMESTAMPDIFF(SECOND, finished_at, NOW()) AS finished_seconds
         FROM private_scan_requests
         WHERE username = %s
         ORDER BY id DESC
@@ -405,6 +425,155 @@ def _latest_private_scan(conn, username: str):
     row = cur.fetchone()
     cur.close()
     return row
+
+
+_WA_DIR = Path(__file__).resolve().parent / "wa_scraper"
+_WA_LOGIN = _WA_DIR / "wa_login.json"
+_WA_QR = _WA_DIR / "wa_login.png"
+
+
+def _wake_private_scan() -> None:
+    """Ask the running scraper to claim the queue now, instead of waiting for its timer."""
+    wake = _WA_DIR / "private_scan.wake"
+    try:
+        wake.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
+    except OSError as err:
+        print(f"Private scan wake failed: {err}")
+
+
+def _ago(seconds) -> str:
+    if seconds is None:
+        return ""
+    seconds = max(0, int(seconds))
+    if seconds < 10:
+        return "just now"
+    if seconds < 60:
+        return f"{seconds} seconds ago"
+    minutes = seconds // 60
+    if minutes < 60:
+        unit = "minute" if minutes == 1 else "minutes"
+        return f"{minutes} {unit} ago"
+    hours = minutes // 60
+    unit = "hour" if hours == 1 else "hours"
+    return f"{hours} {unit} ago"
+
+
+def _whatsapp_link_status() -> dict:
+    """Whether the scraper process is connected and still reporting."""
+    info = {
+        "connected": False,
+        "status": "offline",
+        "message": "The WhatsApp scraper is not running.",
+    }
+    if not _WA_LOGIN.is_file():
+        return info
+    try:
+        loaded = json.loads(_WA_LOGIN.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        info["message"] = "Could not read the scraper status."
+        return info
+    if not isinstance(loaded, dict):
+        return info
+    info["status"] = str(loaded.get("status") or "offline")
+    updated = loaded.get("updated")
+    age = None
+    if updated:
+        try:
+            stamp = datetime.fromisoformat(str(updated).replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            age = (datetime.now(timezone.utc) - stamp).total_seconds()
+        except ValueError:
+            age = None
+    fresh = age is not None and age <= _SCRAPER_HEARTBEAT_SECONDS
+    info["connected"] = info["status"] == "ready" and fresh
+    if info["status"] == "ready" and not fresh:
+        info["message"] = "The scraper stopped reporting."
+    elif info["status"] == "ready":
+        info["message"] = "WhatsApp is connected."
+    elif info["status"] in ("starting", "authenticated", "qr"):
+        info["message"] = "WhatsApp is still connecting."
+    else:
+        info["message"] = "WhatsApp is not connected."
+    return info
+
+
+def _private_scan_state(row, link: dict | None = None) -> dict:
+    """Plain-language status a logged-in athlete can read without reloading."""
+    link = link or _whatsapp_link_status()
+    connected = bool(link.get("connected"))
+    if connected:
+        lead = "WhatsApp is connected. Requesting a scan starts it immediately."
+    elif link.get("status") in ("starting", "authenticated", "qr"):
+        lead = (
+            "WhatsApp is still connecting. A request you submit stays queued "
+            "and starts on its own as soon as that finishes."
+        )
+    else:
+        lead = (
+            "WhatsApp is not connected, so a scan cannot start until the scraper is back. "
+            "A request you submit stays queued and starts on its own once it is."
+        )
+
+    detail = ""
+    kind = "none"
+    show_scans_link = False
+    busy = False
+    if row:
+        weeks = int(row.get("weeks") or 1)
+        span = f"{weeks} week" if weeks == 1 else f"{weeks} weeks"
+        status = row.get("status") or ""
+        age = row.get("age_seconds")
+        kind = status if status in ("queued", "running", "done", "error") else "error"
+        busy = status in ("queued", "running") and (age is None or int(age) < _PRIVATE_SCAN_ACTIVE_SECONDS)
+        note = (row.get("note") or "").strip()
+        if status == "queued":
+            when = _ago(age) or "recently"
+            if connected and (age is None or int(age) < 15):
+                detail = (
+                    f"Last request: the last {span}, asked {when}. "
+                    "The scraper was just told to start it."
+                )
+            elif connected:
+                detail = (
+                    f"Last request: the last {span}, asked {when}. "
+                    "It is still waiting for the scraper to claim it."
+                )
+            else:
+                detail = (
+                    f"Last request: the last {span}, asked {when}. "
+                    "It is waiting for the WhatsApp connection."
+                )
+        elif status == "running":
+            when = _ago(row.get("running_seconds")) or _ago(age) or "just now"
+            detail = f"Reading your messages from the last {span}. Started {when}."
+        elif status == "done":
+            saved = int(row.get("saved_count") or 0)
+            images = f"{saved} new image" if saved == 1 else f"{saved} new images"
+            when = _ago(row.get("finished_seconds")) or "just now"
+            detail = f"Finished {when}. Saved {images}."
+            if note:
+                detail += f" {note}"
+            detail += " Detected splits show up under My scans once each image is read."
+            show_scans_link = True
+        else:
+            when = _ago(row.get("finished_seconds")) or _ago(age) or "recently"
+            detail = f"Could not finish ({when})."
+            if note:
+                detail += f" {note}"
+
+    return {
+        "connected": connected,
+        "busy": busy,
+        "lead": lead,
+        "detail": detail,
+        "kind": kind,
+        "show_scans_link": show_scans_link,
+    }
+
+
+def _load_private_scan_state(conn, username: str) -> dict:
+    return _private_scan_state(_latest_private_scan(conn, username), _whatsapp_link_status())
 
 
 def _ensure_whatsapp_phone_column(conn) -> None:
@@ -776,11 +945,23 @@ def register():
                     "register.html", reg_form=_registration_form_values(), **REGISTER_TEMPLATE_CTX
                 ), 409
             conn.commit()
+            linked = 0
+            if wa_phone:
+                try:
+                    linked = ocr_processor.link_unmatched_scans(wa_phone)
+                except mysql.connector.Error as link_err:
+                    print(f"Scan link error: {link_err}")
             session["user"] = email_norm
+            scan_note = ""
+            if linked:
+                scan_note = f" Linked {linked} earlier workout scan{'s' if linked != 1 else ''}."
             if roster_name_is_admin(roster_row.get("full_name"), roster_row.get("is_coxswain")):
-                flash("Account created, linked to your roster name, and set as an admin.", "success")
+                flash(
+                    "Account created, linked to your roster name, and set as an admin." + scan_note,
+                    "success",
+                )
             else:
-                flash("Account created and linked to your roster name.", "success")
+                flash("Account created and linked to your roster name." + scan_note, "success")
             return redirect(url_for("dashboard"))
         except mysql.connector.Error as err:
             conn.rollback()
@@ -1567,7 +1748,7 @@ def profile():
             current_six_k=current_six_k,
             is_coxswain=is_coxswain,
             predictions_enabled=predictions_enabled,
-            private_scan=None,
+            scan_state=_private_scan_state(None),
             scan_week_choices=(1, 2, 4, 8, 12),
         )
 
@@ -1615,7 +1796,19 @@ def profile():
             )
             conn.commit()
             cur.close()
-            flash("Profile updated.", "success")
+            linked = 0
+            if phone_norm:
+                try:
+                    linked = ocr_processor.link_unmatched_scans(phone_norm)
+                except mysql.connector.Error as link_err:
+                    print(f"Scan link error: {link_err}")
+            if linked:
+                flash(
+                    f"Profile updated. Linked {linked} earlier scan{'s' if linked != 1 else ''} to your account.",
+                    "success",
+                )
+            else:
+                flash("Profile updated.", "success")
         except mysql.connector.Error as err:
             conn.rollback()
             print(f"Profile update error: {err}")
@@ -1624,7 +1817,7 @@ def profile():
             conn.close()
         return redirect(url_for("profile"))
 
-    private_scan = None
+    scan_state = _private_scan_state(None)
     try:
         _ensure_whatsapp_phone_column(conn)
         _ensure_user_profile_columns(conn)
@@ -1644,7 +1837,7 @@ def profile():
             is_coxswain = bool(row.get("is_coxswain"))
             predictions_enabled = pacing.profile_supports_predictions(row)
         cur.close()
-        private_scan = _latest_private_scan(conn, user)
+        scan_state = _load_private_scan_state(conn, user)
     except mysql.connector.Error as err:
         print(f"Profile load error: {err}")
     finally:
@@ -1657,7 +1850,7 @@ def profile():
         current_six_k=current_six_k,
         is_coxswain=is_coxswain,
         predictions_enabled=predictions_enabled,
-        private_scan=private_scan,
+        scan_state=scan_state,
         scan_week_choices=(1, 2, 4, 8, 12),
     )
 
@@ -1686,20 +1879,18 @@ def profile_private_scan():
             flash("Save your WhatsApp number before scanning.", "error")
             return redirect(url_for("profile"))
         current = _latest_private_scan(conn, user)
-        if current and current.get("status") in ("queued", "running"):
-            cur = conn.cursor()
-            cur.execute(
-                """
-                SELECT id FROM private_scan_requests
-                WHERE id = %s AND created_at > NOW() - INTERVAL 45 MINUTE
-                """,
-                (current["id"],),
-            )
-            still_active = cur.fetchone()
-            cur.close()
-            if still_active:
-                flash("A scan for your number is already waiting.", "info")
-                return redirect(url_for("profile"))
+        age = int(current.get("age_seconds") or 0) if current else 0
+        if (
+            current
+            and current.get("status") in ("queued", "running")
+            and age < _PRIVATE_SCAN_ACTIVE_SECONDS
+        ):
+            _wake_private_scan()
+            if current.get("status") == "running":
+                flash("Your scan is already running. This page updates as it goes.", "info")
+            else:
+                flash("Your scan is already queued. The scraper was just told to start it.", "info")
+            return redirect(url_for("profile"))
         cur = conn.cursor()
         cur.execute(
             """
@@ -1710,11 +1901,19 @@ def profile_private_scan():
         )
         conn.commit()
         cur.close()
-        flash(
-            f"Scan queued for the last {weeks} week{'s' if weeks != 1 else ''}. "
-            "Images from your number will show up under My scans when it finishes.",
-            "success",
-        )
+        _wake_private_scan()
+        span = "week" if weeks == 1 else "weeks"
+        if _whatsapp_link_status().get("connected"):
+            flash(
+                f"Scan started for the last {weeks} {span}. It is picking up your messages now.",
+                "success",
+            )
+        else:
+            flash(
+                f"Scan saved for the last {weeks} {span}. "
+                "WhatsApp is not connected, so it will start as soon as the scraper is back.",
+                "info",
+            )
     except mysql.connector.Error as err:
         conn.rollback()
         print(f"Private scan queue error: {err}")
@@ -1722,6 +1921,28 @@ def profile_private_scan():
     finally:
         conn.close()
     return redirect(url_for("profile"))
+
+
+@login_required
+@app.route("/profile/private-scan/status")
+def profile_private_scan_status():
+    """Live status for the signed-in athlete's latest personal scan."""
+    user = session["user"]
+    conn = get_db_connection()
+    if conn is None:
+        state = _private_scan_state(None)
+        state["detail"] = "Database unavailable."
+        return jsonify(state), 503
+    try:
+        state = _load_private_scan_state(conn, user)
+    except mysql.connector.Error as err:
+        print(f"Private scan status error: {err}")
+        state = _private_scan_state(None)
+        state["detail"] = "Could not read the scan status."
+        return jsonify(state), 500
+    finally:
+        conn.close()
+    return jsonify(state)
 
 
 def _row_workout_date_as_date(value) -> date:
@@ -1879,11 +2100,13 @@ def _load_user_scan(conn, username: str, scan_id: int) -> tuple[dict | None, dic
 def my_scans_list():
     user = session["user"]
     rows: list = []
+    scan_state = _private_scan_state(None)
     conn = get_db_connection()
     if conn is None:
         flash("Unable to reach the database.", "error")
     else:
         try:
+            scan_state = _load_private_scan_state(conn, user)
             phone = _user_whatsapp_phone(conn, user)
             sender_norm = ocr_processor.normalize_phone(phone)
             cur = conn.cursor(dictionary=True)
@@ -1932,6 +2155,7 @@ def my_scans_list():
     return render_template(
         "my_scans.html",
         scans=rows,
+        scan_state=scan_state,
         format_split=pacing.format_split,
         format_minutes=format_minutes,
         is_steady_workout=pacing.is_steady_state_workout,
@@ -2534,12 +2758,30 @@ def admin_scans():
     scans: list = []
     counts: dict = {}
 
+    try:
+        ocr_processor.link_unmatched_scans()
+    except mysql.connector.Error as link_err:
+        print(f"Scan link error: {link_err}")
+
     conn = get_db_connection()
     if conn:
         try:
             cur = conn.cursor(dictionary=True)
             cur.execute(
-                "SELECT status, COUNT(*) AS n FROM pending_whatsapp_scans GROUP BY status"
+                """
+                SELECT status,
+                       SUM(
+                         CASE
+                           WHEN status = 'no_user'
+                            AND matched_username IS NOT NULL
+                            AND matched_username != ''
+                           THEN 0
+                           ELSE 1
+                         END
+                       ) AS n
+                FROM pending_whatsapp_scans
+                GROUP BY status
+                """
             )
             counts = {row["status"]: int(row["n"]) for row in cur.fetchall()}
 
@@ -2552,7 +2794,16 @@ def admin_scans():
                 ORDER BY received_at DESC
                 LIMIT 120
             """
-            if status_filter in valid_statuses:
+            if status_filter == "no_user":
+                cur.execute(
+                    base_q.format(
+                        where=(
+                            "WHERE status = 'no_user' "
+                            "AND (matched_username IS NULL OR matched_username = '')"
+                        )
+                    )
+                )
+            elif status_filter in valid_statuses:
                 cur.execute(base_q.format(where="WHERE status = %s"), (status_filter,))
             else:
                 cur.execute(base_q.format(where=""))
@@ -2587,11 +2838,6 @@ def admin_scans_process_pending():
         "success" if result["errors"] == 0 else "error",
     )
     return redirect(url_for("admin_scans"))
-
-
-_WA_DIR = Path(__file__).resolve().parent / "wa_scraper"
-_WA_LOGIN = _WA_DIR / "wa_login.json"
-_WA_QR = _WA_DIR / "wa_login.png"
 
 
 @app.route("/admin/whatsapp")

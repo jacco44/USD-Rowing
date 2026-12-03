@@ -97,12 +97,14 @@
   <h2 style="font-size:1.05rem;margin:0 0 0.4rem">Load past workouts</h2>
   <p style="font-size:0.85rem;color:var(--text-muted);line-height:1.5;margin:0 0 1rem">
     Scan the Workouts chat for screenshots sent from your number only.
-    Other people's messages are left out. The server picks up the request on its next pass.
+    Other people's messages are left out.
   </p>
   {% if not current_phone %}
   <p style="font-size:0.85rem;color:var(--text-muted)">Save your WhatsApp number above before starting a scan.</p>
   {% else %}
-  <form method="post" action="{{ url_for('profile_private_scan') }}">
+  {% set show_scan_link = true %}
+  {% include "_private_scan_status.html" %}
+  <form method="post" action="{{ url_for('profile_private_scan') }}" style="margin-top:1rem">
     <div class="field">
       <label class="field-label" for="scan_weeks">How far back</label>
       <select name="weeks" id="scan_weeks" style="width:100%">
@@ -114,24 +116,15 @@
       </select>
       <p style="font-size:0.78rem;color:var(--text-muted);margin-top:0.4rem;line-height:1.45;">
         Uses <strong style="color:rgba(255,255,255,0.75)">{{ current_phone }}</strong>.
+        This page keeps updating while the scan runs.
       </p>
     </div>
     <div class="form-actions">
-      <button type="submit" class="btn-primary" {% if private_scan and private_scan.status in ('queued', 'running') %}disabled{% endif %}>
+      <button type="submit" class="btn-primary" id="private-scan-submit" {% if scan_state.busy %}disabled{% endif %}>
         Scan my number
       </button>
     </div>
   </form>
-  {% if private_scan %}
-  <p style="font-size:0.82rem;color:var(--text-muted);margin:0.9rem 0 0;line-height:1.45;">
-    Latest request: {{ private_scan.weeks }} week{{ 's' if private_scan.weeks != 1 else '' }},
-    {% if private_scan.status == 'queued' %}waiting for the scraper
-    {% elif private_scan.status == 'running' %}running
-    {% elif private_scan.status == 'done' %}finished, {{ private_scan.saved_count }} image{{ 's' if private_scan.saved_count != 1 else '' }} saved
-    {% else %}could not finish{% endif %}
-    {% if private_scan.note %} — {{ private_scan.note }}{% endif %}
-  </p>
-  {% endif %}
   {% endif %}
 </section>
 

@@ -1,0 +1,43 @@
+<div id="private-scan-panel" data-status-url="{{ url_for('profile_private_scan_status') }}">
+  <p id="private-scan-lead" style="font-size:0.85rem;color:var(--text-muted);line-height:1.5;margin:0 0 0.85rem">
+    {{ scan_state.lead }}
+  </p>
+  <p id="private-scan-detail" data-kind="{{ scan_state.kind }}" style="font-size:0.82rem;color:var(--text-muted);line-height:1.45;margin:0.9rem 0 0"{% if not scan_state.detail %} hidden{% endif %}>
+    {{ scan_state.detail }}
+  </p>
+  {% if show_scan_link %}
+  <p id="private-scan-link" style="font-size:0.82rem;margin:0.45rem 0 0"{% if not scan_state.show_scans_link %} hidden{% endif %}>
+    <a href="{{ url_for('my_scans_list') }}">Review what was read</a>
+  </p>
+  {% endif %}
+</div>
+<script>
+  (function () {
+    var panel = document.getElementById('private-scan-panel');
+    if (!panel) return;
+    var url = panel.getAttribute('data-status-url');
+    var lead = document.getElementById('private-scan-lead');
+    var detail = document.getElementById('private-scan-detail');
+    var link = document.getElementById('private-scan-link');
+    function paint(data) {
+      if (!data) return;
+      var button = document.getElementById('private-scan-submit');
+      if (lead) lead.textContent = data.lead || '';
+      if (detail) {
+        detail.textContent = data.detail || '';
+        detail.hidden = !data.detail;
+        if (data.kind) detail.setAttribute('data-kind', data.kind);
+      }
+      if (link) link.hidden = !data.show_scans_link;
+      if (button) button.disabled = !!data.busy;
+    }
+    function tick() {
+      fetch(url, { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
+        .then(function (response) { return response.ok ? response.json() : null; })
+        .then(paint)
+        .catch(function () {});
+    }
+    tick();
+    setInterval(tick, 2000);
+  })();
+</script>

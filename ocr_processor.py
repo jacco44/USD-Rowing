@@ -191,6 +191,84 @@ def phones_match(left: str | None, right: str | None) -> bool:
     return len(a) >= 10 and len(b) >= 10 and a[-10:] == b[-10:]
 
 
+def _status_after_link(status: str, split_seconds, workout_id) -> str:
+    """A linked scan with a split is matched. Logged and split-less scans keep their status."""
+    if split_seconds is not None and not workout_id and status in ("no_user", "pending"):
+        return "matched"
+    return status
+
+
+def link_unmatched_scans(phone: str | None = None) -> int:
+    """Attach scans that still have no account to a user who now has that number.
+
+    Pass a phone to limit the pass to one number (profile save or registration).
+    With no phone, every unmatched scan is checked. Returns how many scans were linked.
+    """
+    target = _normalize_phone(phone or "")
+    if phone is not None and len(target) < 10:
+        return 0
+
+    conn = get_db_connection()
+    if conn is None:
+        return 0
+
+    phone_clause = ""
+    params: list[Any] = []
+    if target:
+        phone_clause = """
+          AND CHAR_LENGTH(REGEXP_REPLACE(s.sender_phone, '[^0-9]', '')) >= 10
+          AND RIGHT(REGEXP_REPLACE(s.sender_phone, '[^0-9]', ''), 10) = RIGHT(%s, 10)
+        """
+        params.append(target)
+
+    cur = None
+    try:
+        cur = conn.cursor(dictionary=True)
+        cur.execute(
+            f"""
+            SELECT s.id, MIN(u.username) AS username,
+                   s.status, s.detected_split_seconds, s.workout_id
+            FROM pending_whatsapp_scans s
+            JOIN rowing_users u
+              ON u.whatsapp_phone IS NOT NULL
+             AND CHAR_LENGTH(REGEXP_REPLACE(u.whatsapp_phone, '[^0-9]', '')) >= 10
+             AND CHAR_LENGTH(REGEXP_REPLACE(s.sender_phone, '[^0-9]', '')) >= 10
+             AND RIGHT(REGEXP_REPLACE(u.whatsapp_phone, '[^0-9]', ''), 10)
+                 = RIGHT(REGEXP_REPLACE(s.sender_phone, '[^0-9]', ''), 10)
+            WHERE (s.matched_username IS NULL OR s.matched_username = '')
+              AND s.status NOT IN ('rejected', 'processing')
+              {phone_clause}
+            GROUP BY s.id, s.status, s.detected_split_seconds, s.workout_id
+            """,
+            tuple(params),
+        )
+        rows = cur.fetchall()
+        linked = 0
+        for row in rows:
+            status = _status_after_link(
+                row["status"], row["detected_split_seconds"], row["workout_id"]
+            )
+            cur.execute(
+                """
+                UPDATE pending_whatsapp_scans
+                SET matched_username = %s, status = %s
+                WHERE id = %s
+                  AND (matched_username IS NULL OR matched_username = '')
+                """,
+                (row["username"], status, row["id"]),
+            )
+            linked += cur.rowcount or 0
+        conn.commit()
+        return linked
+    finally:
+        try:
+            if cur is not None:
+                cur.close()
+        except Exception:  # noqa: BLE001
+            pass
+        conn.close()
+
+
 def scan_belongs_to_user(
     scan: dict[str, Any],
     username: str,
@@ -495,10 +573,19 @@ def process_scan(scan_id: int) -> dict[str, Any]:
 
 
 def process_all_pending() -> dict[str, int]:
-    """OCR every scan that has never been processed. Returns {processed, errors}."""
+    """Link older scans to accounts that now exist, then OCR scans that have never been read.
+
+    Returns {processed, errors, linked}.
+    """
+    linked = 0
+    try:
+        linked = link_unmatched_scans()
+    except mysql.connector.Error as err:
+        print(f"Scan link error: {err}")
+
     conn = get_db_connection()
     if conn is None:
-        return {"processed": 0, "errors": 0}
+        return {"processed": 0, "errors": 0, "linked": linked}
 
     try:
         cur = conn.cursor(dictionary=True)
@@ -524,7 +611,7 @@ def process_all_pending() -> dict[str, int]:
         else:
             processed += 1
 
-    return {"processed": processed, "errors": errors}
+    return {"processed": processed, "errors": errors, "linked": linked}
 
 
 def approve_scan(

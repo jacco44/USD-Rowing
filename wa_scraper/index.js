@@ -203,10 +203,7 @@ client.on('ready', async () => {
     ]);
     process.exit(0);
   }
-  await pollPrivateScans().catch((e) => log('ERROR', 'Private scan poll failed:', e.message));
-  setInterval(() => {
-    pollPrivateScans().catch((e) => log('ERROR', 'Private scan poll failed:', e.message));
-  }, 20000);
+  armPrivateScanWatcher();
 });
 
 // Fires for every new message received by this account.
@@ -683,9 +680,17 @@ async function ensurePrivateScanTable() {
        saved_count INT NOT NULL DEFAULT 0,
        note VARCHAR(500) NULL,
        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+       started_at DATETIME NULL,
        finished_at DATETIME NULL
      )`
   );
+  try {
+    await db.execute(
+      'ALTER TABLE private_scan_requests ADD COLUMN started_at DATETIME NULL'
+    );
+  } catch (err) {
+    if (!err || (err.errno !== 1060 && err.code !== 'ER_DUP_FIELDNAME')) throw err;
+  }
 }
 
 async function finishPrivateScan(id, status, saved, note) {
@@ -732,6 +737,26 @@ async function runPrivateScan(job) {
 }
 
 let _privateBusy = false;
+let _privateWatchArmed = false;
+let _privateWatcher = null;
+const PRIVATE_SCAN_WAKE = path.join(__dirname, 'private_scan.wake');
+
+function armPrivateScanWatcher() {
+  if (_privateWatchArmed) return;
+  _privateWatchArmed = true;
+  const kick = () => {
+    pollPrivateScans().catch((e) => log('ERROR', 'Private scan poll failed:', e.message));
+  };
+  try {
+    _privateWatcher = fs.watch(__dirname, { persistent: true }, (_event, filename) => {
+      if (filename === path.basename(PRIVATE_SCAN_WAKE)) kick();
+    });
+  } catch (err) {
+    log('WARN', 'Could not watch for private scan requests:', err.message);
+  }
+  kick();
+  setInterval(kick, 3000);
+}
 
 async function pollPrivateScans() {
   if (_privateBusy || !client.pupPage) return;
@@ -749,7 +774,9 @@ async function pollPrivateScans() {
     if (!rows.length) return;
     const job = rows[0];
     const [claim] = await db.execute(
-      `UPDATE private_scan_requests SET status = 'running' WHERE id = ? AND status = 'queued'`,
+      `UPDATE private_scan_requests
+       SET status = 'running', started_at = COALESCE(started_at, NOW())
+       WHERE id = ? AND status = 'queued'`,
       [job.id]
     );
     if (!claim.affectedRows) return;

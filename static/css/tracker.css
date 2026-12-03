@@ -2324,21 +2324,22 @@ body.app-shell select option {
 }
 
 .lb-board {
-  padding: 0.35rem 0;
-  overflow: hidden;
+  padding: 0.15rem 0 0.25rem;
+  overflow: auto;
 }
 
 .lb-head,
 .lb-person summary {
   display: grid;
-  grid-template-columns: minmax(9rem, 1.6fr) 4.5rem 6.5rem 5.5rem minmax(6rem, 1fr);
-  gap: 0.5rem;
+  grid-template-columns: 1.25rem minmax(9rem, 1.7fr) 3.5rem 6rem 6rem 6.25rem;
+  column-gap: 0.75rem;
   align-items: center;
-  padding: 0.7rem 1.1rem;
+  padding: 0.68rem 1rem;
 }
 
 .lb-head {
   font-size: 0.7rem;
+  font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--text-muted);
@@ -2358,22 +2359,130 @@ body.app-shell select option {
   display: none;
 }
 
-.lb-person summary::before {
-  content: "▸";
-  color: rgba(255, 255, 255, 0.55);
-  margin-right: 0.4rem;
+.lb-person summary::marker {
+  content: "";
+  font-size: 0;
 }
 
-.lb-person[open] summary::before {
-  content: "▾";
+.lb-person summary:hover {
+  background: rgba(255, 255, 255, 0.045);
 }
 
-.lb-name {
+.lb-person[open] > summary {
+  background: rgba(56, 189, 248, 0.07);
+}
+
+.lb-person summary:focus {
+  outline: none;
+}
+
+.lb-person summary:focus-visible {
+  outline: 2px solid rgba(147, 197, 253, 0.75);
+  outline-offset: -2px;
+  background: rgba(255, 255, 255, 0.045);
+}
+
+.lb-chevron {
+  width: 1.25rem;
+  height: 1.25rem;
+  display: grid;
+  place-items: center;
+}
+
+.lb-person .lb-chevron::before {
+  content: "";
+  width: 0.4rem;
+  height: 0.4rem;
+  border-right: 2px solid rgba(255, 255, 255, 0.5);
+  border-bottom: 2px solid rgba(255, 255, 255, 0.5);
+  transform: rotate(-45deg) translateY(-1px);
+  transition: transform 0.15s ease, border-color 0.15s ease;
+}
+
+.lb-person[open] .lb-chevron::before {
+  transform: rotate(45deg) translateY(-1px);
+  border-color: #93c5fd;
+}
+
+.lb-board .lb-name {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  min-width: 0;
   font-weight: 650;
 }
 
+.lb-board .lb-name .comp-pill {
+  margin-left: 0;
+}
+
+.lb-meta {
+  display: contents;
+}
+
+.lb-team {
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.lb-stat {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.lb-head .lb-stat,
+.lb-head .lb-team {
+  font-weight: 600;
+}
+
+.lb-progress {
+  color: #93c5fd;
+}
+
+.lb-missing {
+  color: rgba(255, 255, 255, 0.35);
+  font-weight: 500;
+}
+
 .lb-detail {
-  padding: 0 1.1rem 0.85rem 2rem;
+  margin: 0 0.85rem 0.75rem 2.4rem;
+  padding: 0.45rem 0.8rem 0.6rem;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.22);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.lb-detail .data-table {
+  margin: 0;
+}
+
+.lb-detail .data-table th {
+  background: transparent;
+  padding-top: 0.2rem;
+}
+
+.lb-detail .data-table th.lb-stat,
+.lb-detail .data-table td.lb-stat {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  font-weight: 650;
+}
+
+.lb-detail .data-table th.lb-stat {
+  font-weight: 600;
+}
+
+.lb-detail .data-table tr:last-child td {
+  border-bottom: none;
+}
+
+.lb-empty-note {
+  margin: 0.2rem 0.15rem;
+  color: var(--text-muted);
+  font-size: 0.88rem;
 }
 
 .wa-login {
@@ -2390,12 +2499,73 @@ body.app-shell select option {
   border-radius: 12px;
 }
 
-@media (max-width: 720px) {
+@media (max-width: 640px) {
   .lb-head {
     display: none;
   }
 
   .lb-person summary {
-    grid-template-columns: 1fr 1fr;
+    min-width: 0;
+    grid-template-columns: 1.25rem minmax(0, 1fr);
+    grid-template-areas:
+      "chev name"
+      "chev meta";
+    row-gap: 0.12rem;
+    align-items: center;
+  }
+
+  .lb-person .lb-chevron {
+    grid-area: chev;
+  }
+
+  .lb-board .lb-name {
+    grid-area: name;
+  }
+
+  .lb-meta {
+    display: flex;
+    grid-area: meta;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.2rem 0.75rem;
+    min-width: 0;
+    color: var(--text-muted);
+    font-size: 0.8rem;
+    font-weight: 600;
+  }
+
+  .lb-person .lb-team,
+  .lb-person .lb-stat {
+    text-align: left;
+    font-weight: 600;
+    font-size: 0.8rem;
+    color: inherit;
+  }
+
+  .lb-person .lb-team::before {
+    content: "Team ";
+  }
+
+  .lb-person .lb-meters::after {
+    content: " m";
+  }
+
+  .lb-person .lb-workouts::after {
+    content: " workouts";
+  }
+
+  .lb-person .lb-progress {
+    margin-left: auto;
+    color: #93c5fd;
+    font-size: 0.95rem;
+  }
+
+  .lb-person .lb-missing {
+    color: rgba(255, 255, 255, 0.35);
+  }
+
+  .lb-detail {
+    margin: 0 0.65rem 0.7rem;
+    overflow-x: auto;
   }
 }

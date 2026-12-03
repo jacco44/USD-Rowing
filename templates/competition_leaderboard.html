@@ -28,15 +28,17 @@
 
 <div class="panel glass lb-board">
   <div class="lb-head">
+    <span class="lb-chevron" aria-hidden="true"></span>
     <span>Rower</span>
-    <span>Team</span>
-    <span>Meters</span>
-    <span>Workouts</span>
-    <span>Progress</span>
+    <span class="lb-team">Team</span>
+    <span class="lb-stat">Meters</span>
+    <span class="lb-stat">Workouts</span>
+    <span class="lb-stat">Progress</span>
   </div>
   {% for row in rows %}
   <details class="lb-person">
     <summary>
+      <span class="lb-chevron" aria-hidden="true"></span>
       <span class="lb-name">
         {% if row.is_me %}
         <a href="{{ url_for('my_rowing', scope=scope) }}">{{ row.name }}</a>
@@ -45,12 +47,14 @@
         {% endif %}
         {% if row.is_coxswain %}<span class="comp-pill">cox</span>{% endif %}
       </span>
-      <span>{{ row.team_number }}</span>
-      <span>{{ "{:,}".format(row.meters|round|int) }}</span>
-      <span>{{ row.workouts }}</span>
-      <span>
-        {% if row.enough %}{{ "%.1f"|format(row.progress) }}
-        {% else %}<span class="mini-label">not enough pace data</span>{% endif %}
+      <span class="lb-meta">
+        <span class="lb-team">{{ row.team_number }}</span>
+        <span class="lb-stat lb-meters">{{ "{:,}".format(row.meters|round|int) }}</span>
+        <span class="lb-stat lb-workouts">{{ row.workouts }}</span>
+        <span class="lb-stat lb-progress">
+          {% if row.enough %}{{ "%.1f"|format(row.progress) }}
+          {% else %}<span class="lb-missing" title="Not enough pace data">—</span>{% endif %}
+        </span>
       </span>
     </summary>
     <div class="lb-detail">
@@ -61,7 +65,7 @@
             <th>Date</th>
             <th>Workout</th>
             <th>Split</th>
-            <th>Meters</th>
+            <th class="lb-stat">Meters</th>
           </tr>
         </thead>
         <tbody>
@@ -70,13 +74,13 @@
             <td>{{ session.date }}</td>
             <td>{{ session.name }}{% if session.note %} <span class="not-counted">{{ session.note }}</span>{% endif %}</td>
             <td>{% if session.split %}{{ session.split }}{% else %}—{% endif %}</td>
-            <td>{{ "{:,}".format(session.meters|round|int) }}</td>
+            <td class="lb-stat">{{ "{:,}".format(session.meters|round|int) }}</td>
           </tr>
           {% endfor %}
         </tbody>
       </table>
       {% else %}
-      <p class="page-sub" style="margin:0">No sessions in this view yet.</p>
+      <p class="lb-empty-note">No sessions in this view yet.</p>
       {% endif %}
     </div>
   </details>
@@ -84,7 +88,7 @@
   <p class="page-sub" style="padding:1rem 1.1rem">No rowers on this team.</p>
   {% endfor %}
 </div>
-<p class="page-sub">Progress stays blank until a rower has a baseline and a later session of the same workout. The list shows the six most recent sessions in this view.</p>
+<p class="page-sub">Progress shows — until a rower has a baseline and a later session of the same workout. Open a row for the six most recent sessions in this view.</p>
 {% else %}
 <p class="empty-hint glass empty-panel">Leaderboard is unavailable.</p>
 {% endif %}

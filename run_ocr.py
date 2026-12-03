@@ -30,7 +30,10 @@ def main() -> int:
         return 1 if errors else 0
 
     result = ocr_processor.process_all_pending()
-    print(f"processed={result['processed']} errors={result['errors']}")
+    print(
+        f"processed={result['processed']} errors={result['errors']} "
+        f"linked={result.get('linked', 0)}"
+    )
     return 1 if result["errors"] else 0
 
 

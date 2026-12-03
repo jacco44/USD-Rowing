@@ -91,6 +91,7 @@
     {% if scan.status == 'pending' %}<span style="color:#93c5fd">Pending OCR</span>
     {% elif scan.status == 'processing' %}<span style="color:#fde047">Processing</span>
     {% elif scan.status == 'matched' %}<span style="color:#86efac">Matched ✓</span>
+    {% elif scan.status == 'no_user' and scan.matched_username %}<span style="color:#86efac">Linked to {{ scan.matched_username.split('@')[0] }}</span>
     {% elif scan.status == 'no_user' %}<span style="color:#fed7aa">No matching account</span>
     {% elif scan.status == 'rejected' %}<span style="color:#fca5a5">Rejected</span>
     {% endif %}

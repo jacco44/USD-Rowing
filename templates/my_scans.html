@@ -9,6 +9,14 @@
   </p>
 </div>
 
+<section class="panel glass" style="padding:1rem 1.25rem;margin-bottom:1.25rem">
+  {% set show_scan_link = false %}
+  {% include "_private_scan_status.html" %}
+  <p style="font-size:0.82rem;margin:0.7rem 0 0">
+    <a href="{{ url_for('profile') }}">Request a scan</a> from Settings. It starts immediately when WhatsApp is connected.
+  </p>
+</section>
+
 {% if scans %}
 <div class="panel glass" style="padding:0;overflow:hidden">
   <table class="data-table" style="table-layout:auto">
