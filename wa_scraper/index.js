@@ -182,11 +182,19 @@ client.on('disconnected', (reason) => {
 });
 
 let _readyTimer = null;
+let _restoreReady = false;
+let _reviving = null;
+let _reviveNotBefore = 0;
 
 client.on('ready', async () => {
   if (_readyTimer) clearTimeout(_readyTimer);
   clearLoginQr();
   writeLoginStatus('ready', 'WhatsApp is connected. The scraper is watching the workouts group.');
+  if (_restoreReady) {
+    _restoreReady = false;
+    log('INFO', 'WhatsApp page restored');
+    return;
+  }
   log('INFO', `Client ready — watching group "${GROUP_NAME}"`);
   if (INITIAL_LIMIT > 0) {
     await scrapeRecent().catch((e) => log('ERROR', 'Initial scrape failed:', e && e.stack ? e.stack : String(e)));
@@ -233,9 +241,9 @@ function samePhone(left, right) {
 // WhatsApp now hands group authors out as opaque @lid ids. The real number
 // lives behind WAWebLidMigrationUtils.toPn inside the logged-in page.
 async function resolvePhoneFromJid(jid) {
-  if (!jid || !client.pupPage) return '';
+  if (!jid) return '';
   try {
-    return await client.pupPage.evaluate((raw) => {
+    return await withWhatsAppPage((page) => page.evaluate((raw) => {
       const digits = (value) => String(value || '').replace(/\D/g, '');
       const textOf = (value) => {
         if (!value) return '';
@@ -276,7 +284,7 @@ async function resolvePhoneFromJid(jid) {
         if (phone) return phone;
       } catch (err) { /* unresolved */ }
       return '';
-    }, jid);
+    }, jid));
   } catch (err) {
     log('WARN', 'Phone resolve failed:', err.message);
     return '';
@@ -303,12 +311,196 @@ async function saveMedia(msg) {
   await saveDownloadedImage(image, libraryMedia);
 }
 
+// ── Page recovery ───────────────────────────────────────────────────────────
+// Puppeteer keeps the old main frame after WhatsApp Web reloads or the tab
+// target is swapped. page.evaluate then throws "Attempted to use detached
+// Frame '<id>'" immediately, and the id never changes until the page is replaced.
+function pageUsable(page) {
+  if (!page) return false;
+  try {
+    if (typeof page.isClosed === 'function' && page.isClosed()) return false;
+    const frame = page.mainFrame();
+    return !!(frame && !frame.detached);
+  } catch (err) {
+    return false;
+  }
+}
+
+function isDetachedFrameError(err) {
+  const message = String((err && err.message) || err);
+  return /detached Frame|Execution context was destroyed|Target closed|Session closed/i.test(message);
+}
+
+function cachedWhatsAppHtml() {
+  if (client.currentIndexHtml) return client.currentIndexHtml;
+  const options = client.options || {};
+  const cache = options.webVersionCache || {};
+  if (!options.webVersion || cache.type === 'none') return '';
+  const dir = cache.path || path.join(process.cwd(), '.wwebjs_cache');
+  try {
+    return fs.readFileSync(path.join(dir, `${options.webVersion}.html`), 'utf8');
+  } catch (err) {
+    return '';
+  }
+}
+
+async function pinCachedWhatsApp(page, html) {
+  if (!html) return;
+  const documentUrl = 'https://web.whatsapp.com/';
+  await page.setRequestInterception(true);
+  page.on('request', (req) => {
+    const answer = req.url() === documentUrl
+      ? req.respond({ status: 200, contentType: 'text/html', body: html })
+      : req.continue();
+    Promise.resolve(answer).catch((err) => {
+      log('WARN', 'WhatsApp request intercept failed:', err && err.message ? err.message : String(err));
+    });
+  });
+}
+
+async function openFreshWhatsAppPage(browser, pages) {
+  const blank = pages.find((candidate) => {
+    if (!pageUsable(candidate)) return false;
+    const url = String(candidate.url() || '');
+    return url === '' || url === 'about:blank';
+  });
+  const page = blank || await browser.newPage();
+  const userAgent = client.options && client.options.userAgent;
+  if (userAgent) await page.setUserAgent(userAgent);
+  if (client.options && client.options.bypassCSP) await page.setBypassCSP(true);
+  await pinCachedWhatsApp(page, cachedWhatsAppHtml());
+  client.pupPage = page;
+  log('WARN', 'WhatsApp page was detached. Opening web.whatsapp.com again.');
+  writeLoginStatus('authenticated', 'The WhatsApp page was reloaded. Waiting for it to finish loading.');
+  await page.goto('https://web.whatsapp.com/', {
+    waitUntil: 'domcontentloaded',
+    timeout: 90000,
+    referer: 'https://whatsapp.com/',
+  });
+  for (const candidate of pages) {
+    if (candidate === page || pageUsable(candidate)) continue;
+    try { await candidate.close(); } catch (err) { /* the old tab is already gone */ }
+  }
+  return page;
+}
+
+async function bindWhatsAppPage(page) {
+  client.pupPage = page;
+  let hasLibrary = false;
+  try {
+    hasLibrary = await page.evaluate(() => typeof window.WWebJS !== 'undefined');
+  } catch (err) {
+    hasLibrary = false;
+  }
+  if (!hasLibrary) {
+    _restoreReady = true;
+    try {
+      await client.inject();
+    } catch (err) {
+      if (isDetachedFrameError(err)) throw err;
+      const message = String((err && err.message) || err);
+      log('WARN', 'WhatsApp reinject failed:', message);
+      if (/auth timeout|ready timeout/i.test(message)) {
+        throw new Error('WhatsApp did not finish loading. Restart the scraper and scan the login code if it asks.');
+      }
+    }
+    const synced = await page.evaluate(() => {
+      try {
+        return !!window.require('WAWebSocketModel').Socket.hasSynced;
+      } catch (err) {
+        return false;
+      }
+    }).catch(() => false);
+    if (synced) {
+      await page.evaluate(() => {
+        if (typeof window.onAppStateHasSyncedEvent === 'function') {
+          return window.onAppStateHasSyncedEvent();
+        }
+      }).catch((err) => {
+        log('WARN', 'WhatsApp sync hook failed:', err && err.message ? err.message : String(err));
+      });
+    }
+  }
+  try {
+    await page.waitForFunction(() => {
+      try {
+        return !!(window.require && window.require('WAWebCollections'));
+      } catch (err) {
+        return false;
+      }
+    }, { timeout: 45000 });
+  } catch (err) {
+    if (isDetachedFrameError(err)) throw err;
+    const state = await page.evaluate(() => {
+      try { return String(window.require('WAWebSocketModel').Socket.state || ''); }
+      catch (inner) { return ''; }
+    }).catch(() => '');
+    if (state === 'UNPAIRED' || state === 'UNPAIRED_IDLE' || state === 'PAIRING') {
+      throw new Error('WhatsApp needs a login. Scan the code on the WA Login page, then run the scan again.');
+    }
+    throw new Error('WhatsApp did not finish loading. Restart the scraper and scan the login code if it asks.');
+  }
+  if (!pageUsable(page)) {
+    throw new Error('WhatsApp page is still detached after reload.');
+  }
+  client.pupPage = page;
+  writeLoginStatus('ready', 'WhatsApp is connected. The scraper is watching the workouts group.');
+  return page;
+}
+
+async function reviveWhatsAppPageOnce() {
+  const browser = client.pupBrowser;
+  if (!browser || !browser.connected) {
+    throw new Error('WhatsApp browser is disconnected. Restart the scraper and scan the login code if it asks.');
+  }
+  let pages = [];
+  try {
+    pages = await browser.pages();
+  } catch (err) {
+    throw new Error('WhatsApp browser is disconnected. Restart the scraper and scan the login code if it asks.');
+  }
+  let page = pages.find((candidate) => {
+    return pageUsable(candidate) && String(candidate.url() || '').includes('web.whatsapp.com');
+  });
+  if (!page) {
+    page = await openFreshWhatsAppPage(browser, pages);
+  } else if (page !== client.pupPage) {
+    log('WARN', 'WhatsApp page was detached. Using the open tab.');
+  }
+  try {
+    return await bindWhatsAppPage(page);
+  } catch (err) {
+    if (!isDetachedFrameError(err)) throw err;
+    log('WARN', 'Recovered WhatsApp tab detached immediately. Opening a new one.');
+    return bindWhatsAppPage(await openFreshWhatsAppPage(browser, await browser.pages()));
+  }
+}
+
+function reviveWhatsAppPage() {
+  if (!_reviving) {
+    _reviving = reviveWhatsAppPageOnce().finally(() => { _reviving = null; });
+  }
+  return _reviving;
+}
+
+async function withWhatsAppPage(run) {
+  let page = pageUsable(client.pupPage) ? client.pupPage : await reviveWhatsAppPage();
+  try {
+    return await run(page);
+  } catch (err) {
+    if (!isDetachedFrameError(err)) throw err;
+    log('WARN', 'WhatsApp frame detached during use. Opening the page again.');
+    page = await reviveWhatsAppPage();
+    return await run(page);
+  }
+}
+
 // ── Initial backfill ────────────────────────────────────────────────────────
 async function listWorkoutImages(options = {}) {
   const limit = options.limit == null ? INITIAL_LIMIT : options.limit;
   const sinceUnix = options.sinceUnix || 0;
   const phoneFilter = options.phone || '';
-  return client.pupPage.evaluate(async (groupName, limit, sinceUnix, phoneFilter) => {
+  return withWhatsAppPage((page) => page.evaluate(async (groupName, limit, sinceUnix, phoneFilter) => {
     const models = window.require('WAWebCollections').Chat.getModelsArray();
     const names = models
       .map((c) => c.name || c.formattedTitle || '')
@@ -472,11 +664,11 @@ async function listWorkoutImages(options = {}) {
       oldest: historyOldest || oldestOf(msgs),
       reached: reachedHistory,
     };
-  }, GROUP_NAME, limit, sinceUnix, phoneFilter);
+  }, GROUP_NAME, limit, sinceUnix, phoneFilter));
 }
 
 async function downloadImage(msgId) {
-  return client.pupPage.evaluate(async (id) => {
+  return withWhatsAppPage((page) => page.evaluate(async (id) => {
     const detail = (err) => String(err && (err.stack || err.message || err));
     let msg;
     try {
@@ -550,7 +742,7 @@ async function downloadImage(msgId) {
       hasKey: !!msg.mediaKey,
       mediaKeys: Object.keys(msg.mediaData).slice(0, 25),
     };
-  }, msgId);
+  }, msgId));
 }
 
 async function usernameForPhone(phone) {
@@ -759,9 +951,20 @@ function armPrivateScanWatcher() {
 }
 
 async function pollPrivateScans() {
-  if (_privateBusy || !client.pupPage) return;
+  if (_privateBusy || !client.pupBrowser) return;
   _privateBusy = true;
   try {
+    if (!pageUsable(client.pupPage)) {
+      if (Date.now() < _reviveNotBefore) return;
+      try {
+        await reviveWhatsAppPage();
+      } catch (err) {
+        _reviveNotBefore = Date.now() + 20000;
+        log('WARN', 'WhatsApp page recovery failed:', String((err && err.message) || err));
+        return;
+      }
+    }
+    if (!pageUsable(client.pupPage)) return;
     await ensurePrivateScanTable();
     const db = getPool();
     const [rows] = await db.execute(
