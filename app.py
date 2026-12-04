@@ -1121,8 +1121,8 @@ def _public_scan_note(note: str) -> str:
     text = (note or "").strip()
     if "detached Frame" in text:
         return (
-            "The WhatsApp browser tab had already closed, so that attempt never read the chat. "
-            "An admin can restart the scraper from WA Login, then you can request the scan again."
+            "The WhatsApp tab was closed, so that attempt did not read the chat. "
+            "It will wait for the scraper that is already signed in. A new browser is not started."
         )
     return text
 
@@ -3473,10 +3473,17 @@ def admin_scans():
 @app.route("/admin/scans/process-pending", methods=["POST"])
 def admin_scans_process_pending():
     result = ocr_processor.process_all_pending()
-    flash(
-        f"OCR batch complete — {result['processed']} processed, {result['errors']} errors.",
-        "success" if result["errors"] == 0 else "error",
-    )
+    if result.get("blocked"):
+        flash(
+            f"{result['blocked']} {result.get('waiting', 0)} scan(s) are still waiting.",
+            "error",
+        )
+    else:
+        flash(
+            f"OCR batch complete — {result['processed']} processed, {result['errors']} errors, "
+            f"{result.get('waiting', 0)} waiting.",
+            "success" if result["errors"] == 0 else "error",
+        )
     return redirect(url_for("admin_scans"))
 
 
@@ -3526,7 +3533,7 @@ def admin_whatsapp_offline():
 @app.route("/admin/whatsapp/run", methods=["POST"])
 @admin_required
 def admin_whatsapp_run():
-    """Start the scraper if it is down, then queue a private-scan pass or a group scrape."""
+    """Queue a private-scan pass or a group scrape on the scraper that is already signed in."""
     action = (request.form.get("action") or "wake").strip()
     scan_raw = (request.form.get("scan_id") or "").strip()
     scan_id = int(scan_raw) if scan_raw.isdigit() else None
@@ -3536,27 +3543,22 @@ def admin_whatsapp_run():
         except OSError as err:
             flash(f"Could not queue the group scrape: {err}", "error")
             return redirect(url_for("admin_whatsapp"))
-        _append_scraper_log("Admin queued a workouts-group scrape.")
-        ok, detail = _ensure_scraper_running()
-        if not ok:
-            flash(f"The group scrape is queued, but the scraper did not start. {detail}", "error")
-        else:
-            flash("The workouts group scrape is queued. It runs once WhatsApp is logged in. Watch the log below.", "success")
+        _append_scraper_log("Admin queued a workouts-group scrape. No new browser was started.")
+        flash(
+            "The workouts group scrape is queued for the scraper that is already running. A new browser was not started.",
+            "success",
+        )
         return redirect(url_for("admin_whatsapp"))
 
     if action == "requeue":
         link = _whatsapp_link_status()
         changed = _requeue_private_scans(include_running=not link.get("connected"))
         _wake_private_scan()
-        ok, detail = _ensure_scraper_running()
         if changed:
             lead = f"Requeued {changed} scan{'s' if changed != 1 else ''}."
         else:
             lead = "There were no failed scans to requeue."
-        if not ok:
-            flash(f"{lead} {detail}", "error")
-        else:
-            flash(f"{lead} The scraper will pick them up once WhatsApp is logged in.", "success")
+        flash(f"{lead} The signed-in scraper will pick them up. A new browser was not started.", "success")
         return redirect(url_for("admin_whatsapp"))
 
     if action == "requeue_one":
@@ -3565,21 +3567,14 @@ def admin_whatsapp_run():
             return redirect(url_for("admin_whatsapp"))
         changed = _requeue_private_scans(scan_id=scan_id, include_running=True)
         _wake_private_scan()
-        ok, detail = _ensure_scraper_running()
         if not changed:
             flash("That scan was not waiting to be requeued.", "info")
-        elif not ok:
-            flash(f"Scan {scan_id} is queued again. {detail}", "error")
         else:
-            flash(f"Scan {scan_id} is queued again and the scraper was told to run it.", "success")
+            flash(f"Scan {scan_id} is queued again for the signed-in scraper. A new browser was not started.", "success")
         return redirect(url_for("admin_whatsapp"))
 
     _wake_private_scan()
-    ok, detail = _ensure_scraper_running()
-    if not ok:
-        flash(detail, "error")
-    else:
-        flash("Queued scans were nudged. They run once WhatsApp is logged in.", "success")
+    flash("Queued scans were nudged. The signed-in scraper will run them. A new browser was not started.", "success")
     return redirect(url_for("admin_whatsapp"))
 
 

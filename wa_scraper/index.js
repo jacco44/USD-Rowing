@@ -217,10 +217,10 @@ client.on('disconnected', (reason) => {
   log('ERROR', 'WhatsApp session ended:', detail);
   clearLoginQr();
   if (_replacing) return;
-  writeLoginStatus('disconnected', AUTH_LOGIN_MESSAGE);
-  replaceScraperProcess(`WhatsApp session ended (${detail})`).catch((err) => {
-    log('ERROR', 'Could not start a new scraper process:', err && err.message ? err.message : String(err));
-  });
+  writeLoginStatus(
+    'disconnected',
+    'WhatsApp disconnected this browser. This process will not start another one. Restart the scheduled scraper if it does not reconnect on its own.'
+  );
 });
 
 let _readyTimer = null;
@@ -472,19 +472,9 @@ function beginReauth() {
 async function withWhatsAppPage(run) {
   if (_replacing) return new Promise(() => {});
   if (!pageUsable(client.pupPage)) {
-    const replaced = await replaceScraperProcess('the WhatsApp tab frame is detached');
-    if (!replaced) throw new Error(AUTH_LOGIN_MESSAGE);
-    return new Promise(() => {});
+    throw new Error('detached Frame: the WhatsApp tab is closed');
   }
-  try {
-    return await run(client.pupPage);
-  } catch (err) {
-    if (!isDetachedFrameError(err)) throw err;
-    log('ERROR', `Refusing detached WhatsApp frame. ${err.message}`);
-    const replaced = await replaceScraperProcess(err.message);
-    if (!replaced) throw new Error(AUTH_LOGIN_MESSAGE);
-    return new Promise(() => {});
-  }
+  return run(client.pupPage);
 }
 
 // ── Initial backfill ────────────────────────────────────────────────────────
@@ -930,19 +920,19 @@ async function runPrivateScan(job) {
     if (_replacing) return;
     const message = String((err && err.message) || err).slice(0, 500);
     if (isDetachedFrameError(err)) {
-      log('ERROR', `Private scan #${job.id} hit a detached WhatsApp frame. Starting a new process instead of reusing it.`);
-      const replaced = await replaceScraperProcess(message);
-      if (replaced) return;
+      _restartNotBefore = Date.now() + 60000;
+      log('ERROR', `Private scan #${job.id} hit a closed WhatsApp tab. Putting it back in the queue. No new browser was started.`);
+      const db = getPool();
+      await db.execute(
+        `UPDATE private_scan_requests
+         SET status = 'queued', note = NULL, started_at = NULL, finished_at = NULL
+         WHERE id = ?`,
+        [job.id]
+      );
+      return;
     }
-    await finishPrivateScan(
-      job.id,
-      'error',
-      0,
-      isDetachedFrameError(err)
-        ? 'detached Frame: the WhatsApp tab had already closed before this scan could read the chat'
-        : message
-    );
-    log('ERROR', `Private scan #${job.id} failed:`, isDetachedFrameError(err) ? AUTH_LOGIN_MESSAGE : message);
+    await finishPrivateScan(job.id, 'error', 0, message);
+    log('ERROR', `Private scan #${job.id} failed:`, message);
   }
 }
 
@@ -971,12 +961,8 @@ function armPrivateScanWatcher() {
 
 async function pollPrivateScans() {
   if (_privateBusy || _replacing || _scrapeBusy || !client.pupBrowser) return;
-  if (!pageUsable(client.pupPage)) {
-    if (Date.now() < _restartNotBefore) return;
-    const replaced = await replaceScraperProcess('the WhatsApp tab frame is detached');
-    if (!replaced) _restartNotBefore = Date.now() + 20000;
-    return;
-  }
+  if (Date.now() < _restartNotBefore) return;
+  if (!pageUsable(client.pupPage)) return;
   _privateBusy = true;
   try {
     await ensurePrivateScanTable();

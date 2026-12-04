@@ -43,7 +43,7 @@
       <button type="submit" class="btn-sm btn-muted">Set status to logged out</button>
     </form>
   </div>
-  <p class="page-sub" style="margin:0.55rem 0 0">Restart keeps the saved login and opens a new browser tab. Sign in again is the one to use when WhatsApp has rejected the session. Set status to logged out is how you correct a status file that still says logged in after the process has stopped.</p>
+  <p class="page-sub" style="margin:0.55rem 0 0">Restart and Sign in again are the only buttons that start a browser. Restart keeps the saved login. Sign in again drops it and shows a new QR code. Queued scans and the group scrape wait for the scraper that is already signed in. Set status to logged out corrects a status file that still says logged in after the process has stopped.</p>
 
   <div class="wa-actions" style="margin-top:0.9rem">
     <form method="post" action="{{ url_for('admin_whatsapp_run') }}">

@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Run AWS Textract OCR on WhatsApp scan(s). Safe to call from cron or the wa_scraper."""
+"""Run AWS Textract OCR on WhatsApp scans that are still unread.
+
+Pending scans are included, including ones whose last attempt stored
+"OCR error: ..." in admin_notes. Pass scan ids to read those rows only.
+
+Prints one line per scan. Exit code is 1 when a scan fails or OCR cannot start.
+"""
 import sys
 from pathlib import Path
 
@@ -9,9 +15,31 @@ sys.path.insert(0, str(PROJECT_ROOT))
 import ocr_processor  # noqa: E402
 
 
+def _print_result(scan_id: int, result: dict) -> None:
+    if result.get("skipped"):
+        note = result.get("note") or "no previous note"
+        print(f"scan #{scan_id}: waiting ({result.get('status') or 'pending'}) — {note}")
+        return
+    if result.get("error"):
+        print(f"scan #{scan_id}: FAILED — {result['error']}", file=sys.stderr)
+        return
+    split = result.get("split_seconds")
+    distance = result.get("distance_meters")
+    user = result.get("matched_username") or "no match"
+    print(
+        f"scan #{scan_id}: status={result.get('status')} split={split} "
+        f"distance={distance} user={user}"
+    )
+
+
 def main() -> int:
+    print(f"python={sys.executable}")
     if len(sys.argv) > 1:
         errors = 0
+        missing = ocr_processor.textract_import_error()
+        if missing:
+            print(missing, file=sys.stderr)
+            return 1
         for raw_id in sys.argv[1:]:
             try:
                 scan_id = int(raw_id)
@@ -20,21 +48,24 @@ def main() -> int:
                 errors += 1
                 continue
             result = ocr_processor.process_scan(scan_id)
+            _print_result(scan_id, result)
             if result.get("error"):
-                print(f"scan #{scan_id}: {result['error']}", file=sys.stderr)
                 errors += 1
-            else:
-                split = result.get("split_seconds")
-                user = result.get("matched_username") or "no match"
-                print(f"scan #{scan_id}: split={split}, user={user}")
         return 1 if errors else 0
 
     result = ocr_processor.process_all_pending()
+    waiting = result.get("waiting", 0)
     print(
-        f"processed={result['processed']} errors={result['errors']} "
-        f"linked={result.get('linked', 0)}"
+        f"waiting={waiting} linked={result.get('linked', 0)} "
+        f"processed={result['processed']} errors={result['errors']}"
     )
-    return 1 if result["errors"] else 0
+    if result.get("blocked"):
+        print(result["blocked"], file=sys.stderr)
+    for item in result.get("results") or []:
+        _print_result(int(item.get("id") or 0), item)
+    if waiting == 0 and not result.get("blocked"):
+        print("No pending or stuck scans are missing OCR text.")
+    return 1 if result["errors"] or result.get("blocked") else 0
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -28,18 +29,29 @@ from database import get_db_connection
 _textract_client = None
 
 
+def textract_import_error() -> str | None:
+    """None when this Python can import boto3. Otherwise the reason OCR cannot start."""
+    try:
+        import boto3  # noqa: PLC0415
+    except ImportError:
+        return (
+            f"boto3 is not installed for {sys.executable}. "
+            f"Run: {sys.executable} -m pip install boto3"
+        )
+    return None
+
+
 def _get_textract_client():
     """Return a boto3 Textract client, initialised once."""
     global _textract_client
     if _textract_client is not None:
         return _textract_client
 
-    try:
-        import boto3  # noqa: PLC0415
-    except ImportError as exc:
-        raise RuntimeError(
-            "boto3 is not installed. Run: pip install boto3"
-        ) from exc
+    missing = textract_import_error()
+    if missing:
+        raise RuntimeError(missing)
+
+    import boto3  # noqa: PLC0415
 
     region = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
     _textract_client = boto3.client("textract", region_name=region)
@@ -546,6 +558,10 @@ def process_scan(scan_id: int) -> dict[str, Any]:
                 detected_distance_meters = %s,
                 matched_username         = %s,
                 status                   = %s,
+                admin_notes              = CASE
+                    WHEN admin_notes LIKE 'OCR error:%' THEN NULL
+                    ELSE admin_notes
+                END,
                 processed_at             = NOW()
             WHERE id = %s
             """,
@@ -572,10 +588,39 @@ def process_scan(scan_id: int) -> dict[str, Any]:
         conn.close()
 
 
-def process_all_pending() -> dict[str, int]:
-    """Link older scans to accounts that now exist, then OCR scans that have never been read.
+def list_ocr_queue() -> dict[str, Any]:
+    """Scans that still need a read: pending or stuck, including an earlier OCR error.
 
-    Returns {processed, errors, linked}.
+    A previous failure leaves status as pending and stores the reason in admin_notes.
+    Those rows are included. Scans that already have OCR text are not.
+    """
+    conn = get_db_connection()
+    if conn is None:
+        return {"rows": [], "error": "Database unavailable"}
+
+    try:
+        cur = conn.cursor(dictionary=True)
+        cur.execute(
+            """
+            SELECT id, status, admin_notes, image_path
+            FROM pending_whatsapp_scans
+            WHERE status IN ('pending', 'processing')
+              AND (ocr_raw_text IS NULL OR ocr_raw_text = '')
+            ORDER BY received_at, id
+            """
+        )
+        rows = cur.fetchall()
+        cur.close()
+        return {"rows": rows, "error": None}
+    finally:
+        conn.close()
+
+
+def process_all_pending() -> dict[str, Any]:
+    """Link unmatched scans, then OCR every pending or stuck scan that has no text yet.
+
+    Returns processed, errors, linked, waiting, blocked, and results.
+    When boto3 is missing, no row is rewritten: the same error is not stored again.
     """
     linked = 0
     try:
@@ -583,35 +628,57 @@ def process_all_pending() -> dict[str, int]:
     except mysql.connector.Error as err:
         print(f"Scan link error: {err}")
 
-    conn = get_db_connection()
-    if conn is None:
-        return {"processed": 0, "errors": 0, "linked": linked}
+    queue = list_ocr_queue()
+    if queue.get("error"):
+        return {
+            "processed": 0,
+            "errors": 0,
+            "linked": linked,
+            "waiting": 0,
+            "blocked": queue["error"],
+            "results": [],
+        }
 
-    try:
-        cur = conn.cursor(dictionary=True)
-        cur.execute(
-            """
-            SELECT id FROM pending_whatsapp_scans
-            WHERE status = 'pending'
-              AND ocr_raw_text IS NULL
-              AND (admin_notes IS NULL OR admin_notes NOT LIKE 'OCR error:%')
-            """
-        )
-        ids = [row["id"] for row in cur.fetchall()]
-        cur.close()
-    finally:
-        conn.close()
+    rows = queue["rows"]
+    missing = textract_import_error()
+    if missing:
+        return {
+            "processed": 0,
+            "errors": 0,
+            "linked": linked,
+            "waiting": len(rows),
+            "blocked": missing,
+            "results": [
+                {
+                    "id": row["id"],
+                    "status": row.get("status"),
+                    "note": row.get("admin_notes") or "",
+                    "skipped": True,
+                }
+                for row in rows
+            ],
+        }
 
     processed = 0
     errors = 0
-    for scan_id in ids:
-        result = process_scan(scan_id)
+    results: list[dict[str, Any]] = []
+    for row in rows:
+        result = process_scan(int(row["id"]))
+        result["id"] = row["id"]
+        results.append(result)
         if result.get("error"):
             errors += 1
         else:
             processed += 1
 
-    return {"processed": processed, "errors": errors, "linked": linked}
+    return {
+        "processed": processed,
+        "errors": errors,
+        "linked": linked,
+        "waiting": len(rows),
+        "blocked": None,
+        "results": results,
+    }
 
 
 def approve_scan(
