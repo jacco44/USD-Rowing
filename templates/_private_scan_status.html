@@ -11,10 +11,20 @@
   </p>
   {% endif %}
   {% if is_admin %}
-  <form id="private-scan-reauth" method="post" action="{{ url_for('admin_whatsapp_reauth') }}" style="margin-top:0.85rem"{% if not scan_state.needs_login %} hidden{% endif %}>
+  <p id="private-scan-admin" style="font-size:0.78rem;margin:0.85rem 0 0;line-height:1.45"{% if scan_state.connected %} hidden{% endif %}>
+    <a href="{{ url_for('admin_whatsapp') }}">Open WA Login</a>
+    to see if WhatsApp is logged in, scan a new code, or read the scraper log.
+  </p>
+  <form id="private-scan-restart" method="post" action="{{ url_for('admin_whatsapp_restart') }}" style="margin-top:0.85rem"{% if not scan_state.page_closed %} hidden{% endif %}>
+    <button type="submit" class="btn-primary">Restart the scraper</button>
+    <p style="font-size:0.78rem;color:var(--text-muted);margin:0.45rem 0 0;line-height:1.45">
+      Keeps the saved login and opens a new WhatsApp tab. Use this when the tab has closed.
+    </p>
+  </form>
+  <form id="private-scan-reauth" method="post" action="{{ url_for('admin_whatsapp_reauth') }}" style="margin-top:0.85rem"{% if not scan_state.needs_login or scan_state.awaiting_qr %} hidden{% endif %} onsubmit="return confirm('This drops the saved WhatsApp login and shows a new QR code on WA Login.');">
     <button type="submit" class="btn-primary">Sign in to WhatsApp again</button>
     <p style="font-size:0.78rem;color:var(--text-muted);margin:0.45rem 0 0;line-height:1.45">
-      Drops the saved login and shows a new code on WA Login. That login is kept for later scrapers until WhatsApp rejects it.
+      Drops the saved login, restarts the scraper, and opens WA Login where the QR code appears.
     </p>
   </form>
   {% endif %}
@@ -38,7 +48,11 @@
       }
       if (link) link.hidden = !data.show_scans_link;
       var reauth = document.getElementById('private-scan-reauth');
-      if (reauth) reauth.hidden = !data.needs_login;
+      if (reauth) reauth.hidden = !data.needs_login || !!data.awaiting_qr;
+      var restart = document.getElementById('private-scan-restart');
+      if (restart) restart.hidden = !data.page_closed;
+      var adminLink = document.getElementById('private-scan-admin');
+      if (adminLink) adminLink.hidden = !!data.connected;
       if (button) button.disabled = !!data.busy;
     }
     function tick() {

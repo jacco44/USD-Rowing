@@ -62,7 +62,9 @@ Accounts that are not linked yet stay off the team standings until an admin atta
 
 ## WhatsApp login
 
-The scraper prints a QR code in the terminal and also writes it for the admin page at `/admin/whatsapp`. On the server, install dependencies in `wa_scraper` (`npm install`) and run `npm start`. Open WA Login while logged in as an admin, then scan the code from WhatsApp → Linked devices. The page says when the scraper is connected, and when it has stopped reporting.
+The scraper writes its status and a QR code for the admin page at `/admin/whatsapp`. That page shows whether WhatsApp is logged in, the live tail of `wa_scraper/scraper.log`, and buttons to restart the scraper, sign in again, correct a stale logged-in status, and run queued scans.
+
+On the server, install dependencies in `wa_scraper` (`npm install`). The WA Login buttons start `node index.js` when the web process can see Node. If they cannot, set `NODE_BIN` to the node executable. A saved login is reused until WhatsApp rejects it or an admin chooses Sign in again. The QR code then appears on WA Login, and the same code is written into the scraper log.
 
 ## What counts
 

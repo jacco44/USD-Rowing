@@ -3,25 +3,227 @@
 {% block content %}
 <div class="page-head">
   <h1 class="page-title">WhatsApp login</h1>
-  <p class="page-sub">The scraper runs on this server. A saved login is reused until WhatsApp rejects it. When that happens, the error is written to the scraper log and the code shows up here.</p>
+  <p class="page-sub">This page shows whether the scraper is logged in, starts it when it is stopped, and shows the login code here. The log underneath is the live tail of <code>wa_scraper/scraper.log</code> on this server.</p>
 </div>
 
-<section class="panel glass wa-login">
-  {% if wa.status == 'ready' %}
-  <p class="page-sub" style="margin:0">WhatsApp is connected. The scraper is watching the workouts group.</p>
-  {% elif has_qr %}
-  <p class="page-sub">WhatsApp needs a new login. On the phone that should own this scraper, open WhatsApp, then Linked devices, then Link a device, and scan this code. It refreshes on its own. Reload this page if it expires.</p>
-  <img class="wa-qr" src="{{ url_for('admin_whatsapp_qr') }}" alt="WhatsApp login QR code">
-  {% else %}
-  <p class="page-sub" style="margin:0">{{ wa.message or 'No login code yet.' }}</p>
+<section class="panel glass wa-login" id="wa-panel"
+         data-status-url="{{ url_for('admin_whatsapp_status') }}"
+         data-qr-base="{{ url_for('admin_whatsapp_qr') }}"
+         data-run-url="{{ url_for('admin_whatsapp_run') }}">
+  <div class="wa-status-row">
+    <span id="wa-pill" class="wa-pill wa-pill-{{ wa.verdict }}">{{ wa.verdict_label }}</span>
+    <p id="wa-session" class="page-sub" style="margin:0">
+      {% if wa.session_saved %}A saved login is on disk.{% else %}No saved login is on disk.{% endif %}
+    </p>
+  </div>
+  <p id="wa-message" class="page-sub">{{ wa.message or 'The scraper has not reported yet.' }}</p>
+  {% if not wa.node_available %}
+  <p class="page-sub">Node.js is not on the PATH for this web process, so the buttons cannot start the scraper. Set <code>NODE_BIN</code> to the node executable and reload.</p>
   {% endif %}
-  {% if stale %}
-  <p class="page-sub">The scraper has not updated in a few minutes. On the server, run <code>npm start</code> inside <code>wa_scraper</code>, then reload this page.</p>
-  {% endif %}
-  <form method="post" action="{{ url_for('admin_whatsapp_reauth') }}" style="margin-top:1rem">
-    <button type="submit" class="btn-primary">Sign in to WhatsApp again</button>
-    <p class="page-sub" style="margin:0.45rem 0 0">This removes the saved login and starts a new one. Use it when the log says WhatsApp rejected the session. The same action from the server is <code>npm run reauth</code> inside <code>wa_scraper</code>.</p>
-  </form>
-  <p class="mini-label" style="margin-top:0.85rem">Status: {{ wa.status or 'unknown' }}{% if wa.updated %} · {{ wa.updated }}{% endif %}</p>
+  <dl class="wa-facts" id="wa-facts">
+    <div><dt>Status file</dt><dd id="wa-file-status">{{ wa.status }}{% if wa.age_label %} · {{ wa.age_label }}{% endif %}</dd></div>
+    <div><dt>Process</dt><dd id="wa-process">{% if wa.pid %}pid {{ wa.pid }}{% if wa.pid_alive %} · running{% else %} · not running{% endif %}{% if wa.pid_alive and not wa.pid_is_scraper %} · not this scraper{% endif %}{% else %}none recorded{% endif %}</dd></div>
+    <div><dt>WhatsApp tab</dt><dd id="wa-tab">{% if wa.page_open is sameas true %}open{% elif wa.page_open is sameas false %}closed{% else %}not reported{% endif %}</dd></div>
+  </dl>
+
+  <div id="wa-qr-wrap"{% if not wa.has_qr %} hidden{% endif %}>
+    <p class="page-sub">On the phone that should own this scraper, open WhatsApp, then Linked devices, then Link a device, and scan this code. It refreshes on its own. The same code is also printed in the log below.</p>
+    <img id="wa-qr" class="wa-qr" src="{% if wa.has_qr %}{{ url_for('admin_whatsapp_qr') }}?v={{ wa.qr_version }}{% endif %}" alt="WhatsApp login QR code">
+  </div>
+  <p id="wa-qr-wait" class="page-sub" hidden>Waiting for WhatsApp to send a login code. It will show up here.</p>
+
+  <div class="wa-actions">
+    <form method="post" action="{{ url_for('admin_whatsapp_restart') }}">
+      <button type="submit" class="btn-primary">Restart scraper</button>
+    </form>
+    <form method="post" action="{{ url_for('admin_whatsapp_reauth') }}" onsubmit="return confirm('This drops the saved WhatsApp login and shows a new QR code on this page.');">
+      <button type="submit" class="btn-sm btn-danger">Sign in again</button>
+    </form>
+    <form method="post" action="{{ url_for('admin_whatsapp_offline') }}" onsubmit="return confirm('This stops the scraper and marks WhatsApp as logged out. The saved login stays on disk.');">
+      <button type="submit" class="btn-sm btn-muted">Set status to logged out</button>
+    </form>
+  </div>
+  <p class="page-sub" style="margin:0.55rem 0 0">Restart keeps the saved login and opens a new browser tab. Sign in again is the one to use when WhatsApp has rejected the session. Set status to logged out is how you correct a status file that still says logged in after the process has stopped.</p>
+
+  <div class="wa-actions" style="margin-top:0.9rem">
+    <form method="post" action="{{ url_for('admin_whatsapp_run') }}">
+      <input type="hidden" name="action" value="wake">
+      <button type="submit" class="btn-sm btn-edit">Run queued scans</button>
+    </form>
+    <form method="post" action="{{ url_for('admin_whatsapp_run') }}">
+      <input type="hidden" name="action" value="requeue">
+      <button type="submit" class="btn-sm btn-edit">Requeue failed scans</button>
+    </form>
+    <form method="post" action="{{ url_for('admin_whatsapp_run') }}">
+      <input type="hidden" name="action" value="group">
+      <button type="submit" class="btn-sm btn-muted">Scrape the workouts group</button>
+    </form>
+  </div>
 </section>
+
+<section class="panel glass">
+  <div class="panel-head">
+    <h2>Recent scan requests</h2>
+    <p class="panel-meta" id="wa-scans-error">{{ wa.scans_error }}</p>
+  </div>
+  <div class="wa-table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>When</th>
+          <th>Athlete</th>
+          <th>Phone</th>
+          <th>Weeks</th>
+          <th>Status</th>
+          <th>Result</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody id="wa-scans">
+        {% for scan in wa.scans %}
+        <tr>
+          <td>{{ scan.when }}</td>
+          <td>{{ scan.username }}</td>
+          <td>{{ scan.phone }}</td>
+          <td>{{ scan.weeks }}</td>
+          <td>{{ scan.status }}</td>
+          <td>{{ scan.note or scan.saved_count }}</td>
+          <td>
+            {% if scan.status in ('error', 'running') %}
+            <form method="post" action="{{ url_for('admin_whatsapp_run') }}">
+              <input type="hidden" name="action" value="requeue_one">
+              <input type="hidden" name="scan_id" value="{{ scan.id }}">
+              <button type="submit" class="btn-sm btn-edit">Queue again</button>
+            </form>
+            {% endif %}
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="7">{{ wa.scans_error or 'No scan requests yet.' }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="panel glass">
+  <div class="panel-head">
+    <h2>Scraper log</h2>
+    <p class="panel-meta">wa_scraper/scraper.log</p>
+  </div>
+  <pre id="wa-log" class="wa-log">{% if wa.log_tail %}{{ wa.log_tail }}{% else %}No scraper log yet. Start the scraper and the output shows up here.{% endif %}</pre>
+</section>
+<script>
+  (function () {
+    var panel = document.getElementById('wa-panel');
+    if (!panel) return;
+    var statusUrl = panel.getAttribute('data-status-url');
+    var qrBase = panel.getAttribute('data-qr-base');
+    var runUrl = panel.getAttribute('data-run-url');
+    var pill = document.getElementById('wa-pill');
+    var session = document.getElementById('wa-session');
+    var message = document.getElementById('wa-message');
+    var fileStatus = document.getElementById('wa-file-status');
+    var processLine = document.getElementById('wa-process');
+    var tabLine = document.getElementById('wa-tab');
+    var qrWrap = document.getElementById('wa-qr-wrap');
+    var qr = document.getElementById('wa-qr');
+    var qrWait = document.getElementById('wa-qr-wait');
+    var log = document.getElementById('wa-log');
+    var scansBody = document.getElementById('wa-scans');
+    var scansError = document.getElementById('wa-scans-error');
+    var qrSrc = qr.getAttribute('src') || '';
+    var scansKey = '';
+
+    function esc(value) {
+      return String(value == null ? '' : value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function paintScans(rows) {
+      if (!scansBody) return;
+      var key = JSON.stringify(rows || []);
+      if (key === scansKey) return;
+      scansKey = key;
+      if (!rows || !rows.length) {
+        var empty = (scansError && scansError.textContent) ? scansError.textContent : 'No scan requests yet.';
+        scansBody.innerHTML = '<tr><td colspan="7">' + esc(empty) + '</td></tr>';
+        return;
+      }
+      scansBody.innerHTML = rows.map(function (scan) {
+        var again = (scan.status === 'error' || scan.status === 'running')
+          ? '<form method="post" action="' + esc(runUrl) + '">'
+            + '<input type="hidden" name="action" value="requeue_one">'
+            + '<input type="hidden" name="scan_id" value="' + esc(scan.id) + '">'
+            + '<button type="submit" class="btn-sm btn-edit">Queue again</button></form>'
+          : '';
+        return '<tr><td>' + esc(scan.when) + '</td><td>' + esc(scan.username)
+          + '</td><td>' + esc(scan.phone) + '</td><td>' + esc(scan.weeks)
+          + '</td><td>' + esc(scan.status) + '</td><td>' + esc(scan.note || scan.saved_count)
+          + '</td><td>' + again + '</td></tr>';
+      }).join('');
+    }
+
+    function paint(data) {
+      if (!data) return;
+      if (pill) {
+        pill.textContent = data.verdict_label || 'Not logged in.';
+        pill.className = 'wa-pill wa-pill-' + (data.verdict || 'unknown');
+      }
+      if (session) {
+        session.textContent = data.session_saved
+          ? 'A saved login is on disk.'
+          : 'No saved login is on disk.';
+      }
+      if (message) message.textContent = data.message || 'The scraper has not reported yet.';
+      if (fileStatus) {
+        fileStatus.textContent = (data.status || 'offline') + (data.age_label ? ' · ' + data.age_label : '');
+      }
+      if (processLine) {
+        if (!data.pid) processLine.textContent = 'none recorded';
+        else {
+          var bits = 'pid ' + data.pid + (data.pid_alive ? ' · running' : ' · not running');
+          if (data.pid_alive && !data.pid_is_scraper) bits += ' · not this scraper';
+          processLine.textContent = bits;
+        }
+      }
+      if (tabLine) {
+        tabLine.textContent = data.page_open === true ? 'open' : (data.page_open === false ? 'closed' : 'not reported');
+      }
+      var showQr = !!data.has_qr;
+      if (qrWrap) qrWrap.hidden = !showQr;
+      if (showQr && qr) {
+        var next = qrBase + '?v=' + (data.qr_version || Date.now());
+        if (qrSrc !== next) {
+          qrSrc = next;
+          qr.src = next;
+        }
+      }
+      if (qrWait) {
+        var waiting = (data.verdict === 'connecting' || data.verdict === 'needs_qr') && !showQr;
+        qrWait.hidden = !waiting;
+      }
+      if (scansError) scansError.textContent = data.scans_error || '';
+      paintScans(data.scans);
+      if (log) {
+        var stick = log.scrollHeight - log.scrollTop - log.clientHeight < 48;
+        var text = data.log_tail || 'No scraper log yet. Start the scraper and the output shows up here.';
+        if (log.textContent !== text) log.textContent = text;
+        if (stick) log.scrollTop = log.scrollHeight;
+      }
+    }
+
+    function tick() {
+      fetch(statusUrl, { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
+        .then(function (response) { return response.ok ? response.json() : null; })
+        .then(paint)
+        .catch(function () {});
+    }
+    tick();
+    setInterval(tick, 2000);
+  })();
+</script>
 {% endblock %}

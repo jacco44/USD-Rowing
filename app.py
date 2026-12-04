@@ -4,6 +4,9 @@ import json
 import os
 import re
 import secrets
+import shutil
+import signal
+import subprocess
 import threading
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -441,6 +444,611 @@ def _wake_private_scan() -> None:
         print(f"Private scan wake failed: {err}")
 
 
+_WA_LOG = _WA_DIR / "scraper.log"
+_WA_START_LOCK = _WA_DIR / ".start_lock"
+_WA_GROUP_SCRAPE = _WA_DIR / "group_scrape.request"
+_WA_REAUTH = _WA_DIR / "reauth.request"
+_WA_SESSION = _WA_DIR / ".wwebjs_auth" / "session-usdrowing-wa-scraper"
+_pid_cache = {"pid": 0, "alive": False, "ours": False, "checked": 0.0}
+
+
+def _read_wa_file() -> dict:
+    if not _WA_LOGIN.is_file():
+        return {}
+    try:
+        loaded = json.loads(_WA_LOGIN.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"status": "error", "message": "Could not read the scraper status file."}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _status_age_seconds(loaded: dict):
+    updated = loaded.get("updated")
+    if not updated:
+        return None
+    try:
+        stamp = datetime.fromisoformat(str(updated).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - stamp).total_seconds()
+
+
+def _status_pid(loaded: dict) -> int:
+    try:
+        pid = int(loaded.get("pid") or 0)
+    except (TypeError, ValueError):
+        return 0
+    return pid if pid > 0 else 0
+
+
+def _write_wa_status(status: str, message: str, pid=None, page_open: bool = False) -> None:
+    payload = {
+        "status": status,
+        "message": message,
+        "updated": datetime.now(timezone.utc).isoformat(),
+        "pid": pid,
+        "page_open": page_open,
+    }
+    _WA_DIR.mkdir(parents=True, exist_ok=True)
+    _WA_LOGIN.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _append_scraper_log(line: str) -> None:
+    try:
+        _WA_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        with _WA_LOG.open("a", encoding="utf-8") as handle:
+            handle.write(f"[{stamp}] [ADMIN] {line}\n")
+    except OSError as err:
+        print(f"WhatsApp log append failed: {err}")
+
+
+def _tail_scraper_log(max_lines: int = 180, max_bytes: int = 80000) -> str:
+    if not _WA_LOG.is_file():
+        return ""
+    try:
+        size = _WA_LOG.stat().st_size
+        with _WA_LOG.open("rb") as handle:
+            handle.seek(max(0, size - max_bytes))
+            raw = handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    lines = raw.splitlines()
+    if size > max_bytes and lines:
+        lines = lines[1:]
+    return "\n".join(lines[-max_lines:])
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _pid_command_line(pid: int) -> str:
+    if pid <= 0:
+        return ""
+    if os.name == "nt":
+        try:
+            completed = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return completed.stdout or ""
+    proc = Path(f"/proc/{pid}/cmdline")
+    try:
+        if proc.is_file():
+            return proc.read_bytes().replace(b"\0", b" ").decode("utf-8", errors="replace")
+    except OSError:
+        pass
+    try:
+        completed = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "args="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return completed.stdout or ""
+
+
+def _pid_is_scraper(pid: int) -> bool:
+    command = _pid_command_line(pid).lower()
+    if not command:
+        return False
+    return "index.js" in command and ("wa_scraper" in command or "node" in command)
+
+
+def _inspect_pid(pid: int) -> tuple[bool, bool]:
+    now = time.time()
+    if _pid_cache["pid"] == pid and now - _pid_cache["checked"] < 5:
+        return bool(_pid_cache["alive"]), bool(_pid_cache["ours"])
+    alive = _pid_alive(pid)
+    ours = _pid_is_scraper(pid) if alive else False
+    _pid_cache.update({"pid": pid, "alive": alive, "ours": ours, "checked": now})
+    return alive, ours
+
+
+def _clear_pid_cache() -> None:
+    _pid_cache["checked"] = 0.0
+
+
+def _node_binary() -> str | None:
+    explicit = (os.environ.get("NODE_BIN") or "").strip()
+    if explicit and Path(explicit).is_file():
+        return explicit
+    found = shutil.which("node") or shutil.which("nodejs")
+    if found:
+        return found
+    for candidate in ("/usr/bin/node", "/usr/local/bin/node", "/usr/bin/nodejs"):
+        if Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def _kill_scraper(pid: int) -> tuple[bool, str]:
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as err:
+            return False, f"Could not stop process {pid}: {err}"
+    else:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            _clear_pid_cache()
+            return True, "The scraper had already stopped."
+        except OSError as err:
+            return False, f"Could not stop process {pid}: {err}"
+        for _ in range(20):
+            if not _pid_alive(pid):
+                break
+            time.sleep(0.25)
+        if _pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+            time.sleep(0.3)
+    _clear_pid_cache()
+    if _pid_alive(pid):
+        return False, f"Process {pid} is still running."
+    return True, "Stopped."
+
+
+def _kill_orphan_browser() -> None:
+    """Close a Chromium left behind by a scraper that already exited."""
+    if os.name == "nt":
+        script = (
+            "Get-CimInstance Win32_Process | "
+            "Where-Object { $_.CommandLine -like '*session-usdrowing-wa-scraper*' } | "
+            "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
+        )
+        try:
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command", script],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return
+        return
+    try:
+        subprocess.run(
+            ["pkill", "-f", "session-usdrowing-wa-scraper"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return
+
+
+def _clear_login_qr() -> None:
+    try:
+        _WA_QR.unlink()
+    except OSError:
+        pass
+
+
+def _claim_start_lock() -> bool:
+    """True when this request may start a scraper. A live start from the last few seconds holds the lock."""
+    try:
+        age = time.time() - _WA_START_LOCK.stat().st_mtime
+    except OSError:
+        age = None
+    if age is not None and age < 8:
+        loaded = _read_wa_file()
+        pid = _status_pid(loaded)
+        alive, ours = _inspect_pid(pid) if pid else (False, False)
+        if alive and ours:
+            return False
+    try:
+        _WA_START_LOCK.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
+    except OSError as err:
+        print(f"WhatsApp start lock failed: {err}")
+        return False
+    return True
+
+
+def _spawn_scraper() -> tuple[bool, str]:
+    node = _node_binary()
+    if not node:
+        return False, "Node.js is not on the PATH for this web process. Set NODE_BIN to the node executable and try again."
+    script = _WA_DIR / "index.js"
+    if not script.is_file():
+        return False, "wa_scraper/index.js is missing on this server."
+    kwargs = {
+        "cwd": str(_WA_DIR),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "env": os.environ.copy(),
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        proc = subprocess.Popen([node, str(script)], **kwargs)
+    except OSError as err:
+        try:
+            _WA_START_LOCK.unlink()
+        except OSError:
+            pass
+        return False, f"Could not start the scraper: {err}"
+    try:
+        _write_wa_status(
+            "starting",
+            "An admin started the scraper. Waiting for it to report.",
+            pid=proc.pid,
+        )
+    except OSError as err:
+        print(f"WhatsApp status write failed: {err}")
+    _clear_pid_cache()
+    return True, "Scraper process started."
+
+
+def _find_scraper_pids() -> list[int]:
+    """Node processes running this scraper's index.js, not the web app."""
+    found: list[int] = []
+    if os.name == "nt":
+        script = (
+            "Get-CimInstance Win32_Process | "
+            "Where-Object { $_.CommandLine -like '*wa_scraper*index.js*' } | "
+            "ForEach-Object { $_.ProcessId }"
+        )
+        try:
+            completed = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", script],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return found
+        for line in (completed.stdout or "").splitlines():
+            line = line.strip()
+            if line.isdigit():
+                found.append(int(line))
+        return found
+    try:
+        completed = subprocess.run(
+            ["ps", "-eo", "pid,args"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return found
+    for line in (completed.stdout or "").splitlines():
+        if "wa_scraper" not in line or "index.js" not in line:
+            continue
+        parts = line.strip().split(None, 1)
+        if not parts or not parts[0].isdigit():
+            continue
+        found.append(int(parts[0]))
+    return found
+
+
+def _stop_recorded_scraper() -> tuple[bool, str]:
+    pids = []
+    recorded = _status_pid(_read_wa_file())
+    if recorded:
+        alive, ours = _inspect_pid(recorded)
+        if alive and ours:
+            pids.append(recorded)
+    for pid in _find_scraper_pids():
+        if pid not in pids:
+            pids.append(pid)
+    if not pids:
+        return True, "No scraper process was recorded."
+    for pid in pids:
+        stopped, why = _kill_scraper(pid)
+        if not stopped:
+            return False, why
+    return True, "Stopped."
+
+
+def _restart_scraper(drop_session: bool) -> tuple[bool, str]:
+    if not _claim_start_lock():
+        return True, "The scraper was just started. This page updates as soon as it reports."
+    stopped, why = _stop_recorded_scraper()
+    if not stopped:
+        try:
+            _WA_START_LOCK.unlink()
+        except OSError:
+            pass
+        return False, why
+    _kill_orphan_browser()
+    _clear_login_qr()
+    try:
+        if drop_session:
+            _WA_REAUTH.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
+            _append_scraper_log(
+                "Admin asked for a new WhatsApp login. Starting the scraper without the saved session."
+            )
+        else:
+            try:
+                _WA_REAUTH.unlink()
+            except OSError:
+                pass
+            _append_scraper_log("Admin restarted the scraper. The saved login is kept.")
+    except OSError as err:
+        return False, f"Could not write the scraper request: {err}"
+    ok, detail = _spawn_scraper()
+    if not ok:
+        return False, detail
+    if drop_session:
+        return True, (
+            "The scraper is starting a new login. The QR code shows on this page when WhatsApp sends it, "
+            "and the same code is written to the log below."
+        )
+    return True, "The scraper is restarting with the saved login. The status on this page updates as it connects."
+
+
+def _mark_whatsapp_offline() -> tuple[bool, str]:
+    stopped, why = _stop_recorded_scraper()
+    if not stopped:
+        return False, why
+    _kill_orphan_browser()
+    _clear_login_qr()
+    try:
+        _WA_REAUTH.unlink()
+    except OSError:
+        pass
+    try:
+        _write_wa_status(
+            "offline",
+            "An admin stopped the scraper and marked WhatsApp as logged out. The saved login is still on disk until you sign in again.",
+        )
+    except OSError as err:
+        return False, f"Could not update the status file: {err}"
+    _append_scraper_log("Admin stopped the scraper and marked WhatsApp as logged out.")
+    _clear_pid_cache()
+    return True, (
+        "WhatsApp is marked logged out and the scraper is stopped. "
+        "The saved login is still on disk. Restart the scraper to use it, or sign in again to replace it."
+    )
+
+
+def _ensure_scraper_running() -> tuple[bool, str]:
+    loaded = _read_wa_file()
+    status = str(loaded.get("status") or "offline")
+    age = _status_age_seconds(loaded)
+    fresh = age is not None and age <= _SCRAPER_HEARTBEAT_SECONDS
+    pid = _status_pid(loaded)
+    alive, ours = _inspect_pid(pid) if pid else (False, False)
+    if alive and not ours:
+        return False, (
+            f"Process {pid} is running, but it does not look like this scraper, so a second one was not started."
+        )
+    page_open = loaded.get("page_open")
+    if not isinstance(page_open, bool):
+        page_open = None
+    verdict, _label, logged_in = _whatsapp_verdict(status, fresh, alive, page_open, False)
+    if not pid and _find_scraper_pids():
+        alive = True
+        verdict, _label, logged_in = _whatsapp_verdict(status, fresh, True, page_open, False)
+    if alive and (logged_in or verdict in ("connecting", "needs_qr")):
+        if logged_in:
+            return True, "The scraper is already running."
+        if verdict == "needs_qr":
+            return True, "The scraper is waiting for the login code on this page."
+        return True, "The scraper is already starting."
+    return _restart_scraper(drop_session=False)
+
+
+def _whatsapp_verdict(status: str, fresh: bool, pid_alive: bool, page_open, has_qr: bool):
+    """Return verdict key, short label, and whether WhatsApp is actually logged in."""
+    status = status or "offline"
+    if not pid_alive:
+        if status == "ready":
+            return (
+                "mismatch",
+                "The status file says logged in, but that scraper process is not running.",
+                False,
+            )
+        return "stopped", "Not logged in. The scraper process is stopped.", False
+    if status == "ready" and fresh and page_open is not False:
+        return "logged_in", "Logged in", True
+    if status == "page_closed" or (status == "ready" and page_open is False):
+        return (
+            "tab_closed",
+            "Not logged in. The scraper is running, but the WhatsApp tab is closed.",
+            False,
+        )
+    if status == "qr" or (has_qr and status == "starting"):
+        return "needs_qr", "Not logged in. Scan the code below.", False
+    if status in ("starting", "authenticated") and fresh:
+        return "connecting", "Connecting to WhatsApp.", False
+    if status in ("auth_failure", "qr_error", "disconnected"):
+        return "rejected", "Not logged in. WhatsApp rejected the saved session.", False
+    if not fresh:
+        return "stopped", "Not logged in. The scraper process is still there, but it stopped reporting.", False
+    return "unknown", "Not logged in.", False
+
+
+def _recent_private_scans(limit: int = 20) -> tuple[list, str]:
+    conn = get_db_connection()
+    if conn is None:
+        return [], "Database unavailable."
+    try:
+        _ensure_private_scan_table(conn)
+        cur = conn.cursor(dictionary=True)
+        cur.execute(
+            """
+            SELECT id, username, phone, weeks, status, saved_count, note,
+                   TIMESTAMPDIFF(SECOND, COALESCE(finished_at, started_at, created_at), NOW()) AS when_seconds
+            FROM private_scan_requests
+            ORDER BY id DESC
+            LIMIT %s
+            """,
+            (limit,),
+        )
+        rows = []
+        for row in cur.fetchall():
+            note = (row.get("note") or "").strip()
+            rows.append(
+                {
+                    "id": int(row["id"]),
+                    "username": row.get("username") or "",
+                    "phone": row.get("phone") or "",
+                    "weeks": int(row.get("weeks") or 0),
+                    "status": row.get("status") or "",
+                    "saved_count": int(row.get("saved_count") or 0),
+                    "note": note[:240],
+                    "when": _ago(row.get("when_seconds")) or "just now",
+                }
+            )
+        cur.close()
+        return rows, ""
+    except mysql.connector.Error as err:
+        print(f"WhatsApp scan list error: {err}")
+        return [], "Could not read scan requests."
+    finally:
+        conn.close()
+
+
+def _requeue_private_scans(scan_id: int | None = None, include_running: bool = False) -> int:
+    conn = get_db_connection()
+    if conn is None:
+        return 0
+    statuses = ("error", "running") if include_running else ("error",)
+    placeholders = ", ".join(["%s"] * len(statuses))
+    params: list = list(statuses)
+    where_id = ""
+    if scan_id is not None:
+        where_id = " AND id = %s"
+        params.append(scan_id)
+    try:
+        _ensure_private_scan_table(conn)
+        cur = conn.cursor()
+        cur.execute(
+            f"""
+            UPDATE private_scan_requests
+            SET status = 'queued', note = NULL, finished_at = NULL, started_at = NULL
+            WHERE status IN ({placeholders}){where_id}
+            """,
+            tuple(params),
+        )
+        changed = int(cur.rowcount) if cur.rowcount and cur.rowcount > 0 else 0
+        conn.commit()
+        cur.close()
+        return changed
+    except mysql.connector.Error as err:
+        conn.rollback()
+        print(f"WhatsApp requeue error: {err}")
+        return 0
+    finally:
+        conn.close()
+
+
+def _whatsapp_admin_snapshot() -> dict:
+    loaded = _read_wa_file()
+    status = str(loaded.get("status") or "offline")
+    age = _status_age_seconds(loaded)
+    fresh = age is not None and age <= _SCRAPER_HEARTBEAT_SECONDS
+    pid = _status_pid(loaded)
+    pid_alive, pid_is_scraper = _inspect_pid(pid) if pid else (False, False)
+    page_open = loaded.get("page_open")
+    if not isinstance(page_open, bool):
+        page_open = None
+    has_qr = _WA_QR.is_file() and status == "qr" and pid_alive
+    verdict, verdict_label, logged_in = _whatsapp_verdict(
+        status, fresh, pid_alive, page_open, has_qr
+    )
+    scans, scans_error = _recent_private_scans()
+    qr_version = 0
+    if has_qr:
+        try:
+            qr_version = int(_WA_QR.stat().st_mtime)
+        except OSError:
+            qr_version = 0
+    return {
+        "status": status,
+        "message": str(loaded.get("message") or "").strip(),
+        "updated": str(loaded.get("updated") or ""),
+        "age_label": _ago(age) if age is not None else "",
+        "fresh": fresh,
+        "pid": pid or None,
+        "pid_alive": pid_alive,
+        "pid_is_scraper": pid_is_scraper,
+        "page_open": page_open,
+        "session_saved": _WA_SESSION.is_dir(),
+        "has_qr": has_qr,
+        "qr_version": qr_version,
+        "verdict": verdict,
+        "verdict_label": verdict_label,
+        "logged_in": logged_in,
+        "log_tail": _tail_scraper_log(),
+        "node_available": _node_binary() is not None,
+        "scans": scans,
+        "scans_error": scans_error,
+    }
+
+
 def _ago(seconds) -> str:
     if seconds is None:
         return ""
@@ -460,48 +1068,52 @@ def _ago(seconds) -> str:
 
 def _whatsapp_link_status() -> dict:
     """Whether the scraper process is connected and still reporting."""
+    loaded = _read_wa_file()
+    status = str(loaded.get("status") or "offline")
+    age = _status_age_seconds(loaded)
+    fresh = age is not None and age <= _SCRAPER_HEARTBEAT_SECONDS
+    pid = _status_pid(loaded)
+    pid_alive, _ours = _inspect_pid(pid) if pid else (False, False)
+    page_open = loaded.get("page_open")
+    if not isinstance(page_open, bool):
+        page_open = None
+    verdict, verdict_label, logged_in = _whatsapp_verdict(
+        status, fresh, pid_alive, page_open, False
+    )
+    reported = str(loaded.get("message") or "").strip()
+    page_closed = verdict == "tab_closed"
+    awaiting_qr = verdict == "needs_qr"
+    needs_login = verdict in ("needs_qr", "rejected")
     info = {
-        "connected": False,
-        "status": "offline",
+        "connected": logged_in,
+        "status": status,
+        "page_closed": page_closed,
+        "awaiting_qr": awaiting_qr,
+        "needs_login": needs_login,
         "message": "The WhatsApp scraper is not running.",
     }
-    if not _WA_LOGIN.is_file():
+    if not loaded:
         return info
-    try:
-        loaded = json.loads(_WA_LOGIN.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        info["message"] = "Could not read the scraper status."
-        return info
-    if not isinstance(loaded, dict):
-        return info
-    info["status"] = str(loaded.get("status") or "offline")
-    updated = loaded.get("updated")
-    age = None
-    if updated:
-        try:
-            stamp = datetime.fromisoformat(str(updated).replace("Z", "+00:00"))
-            if stamp.tzinfo is None:
-                stamp = stamp.replace(tzinfo=timezone.utc)
-            age = (datetime.now(timezone.utc) - stamp).total_seconds()
-        except ValueError:
-            age = None
-    fresh = age is not None and age <= _SCRAPER_HEARTBEAT_SECONDS
-    info["connected"] = info["status"] == "ready" and fresh
-    reported = str(loaded.get("message") or "").strip()
-    info["needs_login"] = info["status"] in ("auth_failure", "disconnected", "qr", "qr_error")
-    if info["status"] == "ready" and not fresh:
-        info["message"] = "The scraper stopped reporting."
-    elif info["status"] == "ready":
+    if logged_in:
         info["message"] = "WhatsApp is connected."
-    elif info["status"] in ("starting", "authenticated"):
-        info["message"] = reported or "WhatsApp is still connecting."
-    elif info["needs_login"]:
-        info["message"] = reported or (
-            "WhatsApp needs a new login. An admin can sign in again from WA Login, "
-            "or run npm run reauth inside wa_scraper."
+    elif page_closed:
+        info["message"] = (
+            "The WhatsApp tab has closed. An admin can restart the scraper from WA Login."
         )
+    elif awaiting_qr:
+        info["message"] = reported or (
+            "WhatsApp needs a new login. The code is on WA Login."
+        )
+    elif needs_login:
+        info["message"] = reported or (
+            "WhatsApp needs a new login. An admin can sign in again from WA Login."
+        )
+    elif verdict == "connecting":
+        info["message"] = reported or "WhatsApp is still connecting."
+    elif verdict == "mismatch":
+        info["message"] = verdict_label
     else:
-        info["message"] = "WhatsApp is not connected."
+        info["message"] = "WhatsApp is not connected. An admin can start the scraper from WA Login."
     return info
 
 
@@ -510,8 +1122,7 @@ def _public_scan_note(note: str) -> str:
     if "detached Frame" in text:
         return (
             "The WhatsApp browser tab had already closed, so that attempt never read the chat. "
-            "Restart the scraper once so it can open a new process. If WhatsApp then asks for a login, "
-            "sign in again from WA Login or run npm run reauth inside wa_scraper."
+            "An admin can restart the scraper from WA Login, then you can request the scan again."
         )
     return text
 
@@ -523,6 +1134,11 @@ def _private_scan_state(row, link: dict | None = None) -> dict:
     needs_login = bool(link.get("needs_login"))
     if needs_login:
         lead = link.get("message") or "WhatsApp needs a new login."
+    elif link.get("page_closed"):
+        lead = (
+            "The WhatsApp tab has closed, so a scan cannot read messages until the scraper restarts. "
+            "An admin can restart it from WA Login. A request you submit stays queued and starts after that."
+        )
     elif connected:
         lead = "WhatsApp is connected. Requesting a scan starts it immediately."
     elif link.get("status") in ("starting", "authenticated"):
@@ -586,6 +1202,8 @@ def _private_scan_state(row, link: dict | None = None) -> dict:
     return {
         "connected": connected,
         "needs_login": needs_login,
+        "page_closed": bool(link.get("page_closed")),
+        "awaiting_qr": bool(link.get("awaiting_qr")),
         "busy": busy,
         "lead": lead,
         "detail": detail,
@@ -2862,52 +3480,106 @@ def admin_scans_process_pending():
     return redirect(url_for("admin_scans"))
 
 
+def _flash_wa_result(ok: bool, detail: str) -> None:
+    flash(detail, "success" if ok else "error")
+
+
 @app.route("/admin/whatsapp")
 @admin_required
 def admin_whatsapp():
-    status = {
-        "status": "offline",
-        "message": "The scraper has not reported in. Start it on this server, then reload this page.",
-    }
-    if _WA_LOGIN.is_file():
-        try:
-            loaded = json.loads(_WA_LOGIN.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                status = loaded
-        except (OSError, json.JSONDecodeError):
-            status = {"status": "error", "message": "Could not read the scraper status file."}
-    stale = False
-    updated = status.get("updated")
-    if updated and status.get("status") != "ready":
-        try:
-            stamp = datetime.fromisoformat(str(updated).replace("Z", "+00:00"))
-            if stamp.tzinfo is None:
-                stamp = stamp.replace(tzinfo=timezone.utc)
-            stale = (datetime.now(timezone.utc) - stamp).total_seconds() > 180
-        except ValueError:
-            stale = False
-    has_qr = _WA_QR.is_file() and status.get("status") == "qr"
-    return render_template("admin_whatsapp.html", wa=status, stale=stale, has_qr=has_qr)
+    return render_template("admin_whatsapp.html", wa=_whatsapp_admin_snapshot())
+
+
+@app.route("/admin/whatsapp/status")
+@admin_required
+def admin_whatsapp_status():
+    return jsonify(_whatsapp_admin_snapshot())
+
+
+@app.route("/admin/whatsapp/restart", methods=["POST"])
+@admin_required
+def admin_whatsapp_restart():
+    """Stop the recorded scraper, if it is ours, and start one with the saved login."""
+    ok, detail = _restart_scraper(drop_session=False)
+    _flash_wa_result(ok, detail)
+    return redirect(url_for("admin_whatsapp"))
 
 
 @app.route("/admin/whatsapp/reauth", methods=["POST"])
 @admin_required
 def admin_whatsapp_reauth():
-    """Ask the running scraper to drop its saved login and show a new QR code."""
-    try:
-        (_WA_DIR / "reauth.request").write_text(
-            datetime.now(timezone.utc).isoformat(),
-            encoding="utf-8",
-        )
-        flash(
-            "The scraper was asked to sign in again. A new code shows here when it restarts. "
-            "That login is kept for later scrapers until WhatsApp rejects it. "
-            "If no code appears, restart the scraper once and try again.",
-            "info",
-        )
-    except OSError as err:
-        print(f"WhatsApp reauth request failed: {err}")
-        flash("Could not ask the scraper to sign in again.", "error")
+    """Stop the scraper and start a new login. The QR code is shown on WA Login."""
+    ok, detail = _restart_scraper(drop_session=True)
+    _flash_wa_result(ok, detail)
+    return redirect(url_for("admin_whatsapp"))
+
+
+@app.route("/admin/whatsapp/offline", methods=["POST"])
+@admin_required
+def admin_whatsapp_offline():
+    """Stop the scraper and rewrite the status file so it no longer says logged in."""
+    ok, detail = _mark_whatsapp_offline()
+    _flash_wa_result(ok, detail)
+    return redirect(url_for("admin_whatsapp"))
+
+
+@app.route("/admin/whatsapp/run", methods=["POST"])
+@admin_required
+def admin_whatsapp_run():
+    """Start the scraper if it is down, then queue a private-scan pass or a group scrape."""
+    action = (request.form.get("action") or "wake").strip()
+    scan_raw = (request.form.get("scan_id") or "").strip()
+    scan_id = int(scan_raw) if scan_raw.isdigit() else None
+    if action == "group":
+        try:
+            _WA_GROUP_SCRAPE.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
+        except OSError as err:
+            flash(f"Could not queue the group scrape: {err}", "error")
+            return redirect(url_for("admin_whatsapp"))
+        _append_scraper_log("Admin queued a workouts-group scrape.")
+        ok, detail = _ensure_scraper_running()
+        if not ok:
+            flash(f"The group scrape is queued, but the scraper did not start. {detail}", "error")
+        else:
+            flash("The workouts group scrape is queued. It runs once WhatsApp is logged in. Watch the log below.", "success")
+        return redirect(url_for("admin_whatsapp"))
+
+    if action == "requeue":
+        link = _whatsapp_link_status()
+        changed = _requeue_private_scans(include_running=not link.get("connected"))
+        _wake_private_scan()
+        ok, detail = _ensure_scraper_running()
+        if changed:
+            lead = f"Requeued {changed} scan{'s' if changed != 1 else ''}."
+        else:
+            lead = "There were no failed scans to requeue."
+        if not ok:
+            flash(f"{lead} {detail}", "error")
+        else:
+            flash(f"{lead} The scraper will pick them up once WhatsApp is logged in.", "success")
+        return redirect(url_for("admin_whatsapp"))
+
+    if action == "requeue_one":
+        if scan_id is None:
+            flash("That scan could not be requeued.", "error")
+            return redirect(url_for("admin_whatsapp"))
+        changed = _requeue_private_scans(scan_id=scan_id, include_running=True)
+        _wake_private_scan()
+        ok, detail = _ensure_scraper_running()
+        if not changed:
+            flash("That scan was not waiting to be requeued.", "info")
+        elif not ok:
+            flash(f"Scan {scan_id} is queued again. {detail}", "error")
+        else:
+            flash(f"Scan {scan_id} is queued again and the scraper was told to run it.", "success")
+        return redirect(url_for("admin_whatsapp"))
+
+    _wake_private_scan()
+    ok, detail = _ensure_scraper_running()
+    if not ok:
+        flash(detail, "error")
+    else:
+        flash("Queued scans were nudged. They run once WhatsApp is logged in.", "success")
     return redirect(url_for("admin_whatsapp"))
 
 
