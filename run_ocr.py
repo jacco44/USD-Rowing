@@ -26,9 +26,11 @@ def _print_result(scan_id: int, result: dict) -> None:
     split = result.get("split_seconds")
     distance = result.get("distance_meters")
     user = result.get("matched_username") or "no match"
+    workout = result.get("workout_id")
+    logged = f" workout=#{workout}" if workout else ""
     print(
         f"scan #{scan_id}: status={result.get('status')} split={split} "
-        f"distance={distance} user={user}"
+        f"distance={distance} user={user}{logged}"
     )
 
 
@@ -57,14 +59,19 @@ def main() -> int:
     waiting = result.get("waiting", 0)
     print(
         f"waiting={waiting} linked={result.get('linked', 0)} "
-        f"processed={result['processed']} errors={result['errors']}"
+        f"processed={result['processed']} errors={result['errors']} "
+        f"logged={result.get('logged', 0)}"
     )
     if result.get("blocked"):
         print(result["blocked"], file=sys.stderr)
     for item in result.get("results") or []:
         _print_result(int(item.get("id") or 0), item)
+    for note in result.get("log_errors") or []:
+        print(note, file=sys.stderr)
     if waiting == 0 and not result.get("blocked"):
         print("No pending or stuck scans are missing OCR text.")
+    if result.get("logged"):
+        print(f"Logged {result['logged']} matched scan(s) into erg_workouts.")
     return 1 if result["errors"] or result.get("blocked") else 0
 
 

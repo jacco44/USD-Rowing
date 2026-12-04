@@ -3481,7 +3481,7 @@ def admin_scans_process_pending():
     else:
         flash(
             f"OCR batch complete — {result['processed']} processed, {result['errors']} errors, "
-            f"{result.get('waiting', 0)} waiting.",
+            f"{result.get('waiting', 0)} waiting, {result.get('logged', 0)} logged as workouts.",
             "success" if result["errors"] == 0 else "error",
         )
     return redirect(url_for("admin_scans"))

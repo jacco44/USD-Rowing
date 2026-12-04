@@ -15,8 +15,10 @@ from __future__ import annotations
 import os
 import re
 import sys
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import mysql.connector
 
@@ -503,7 +505,20 @@ def process_scan(scan_id: int) -> dict[str, Any]:
         already_read = bool((scan.get("ocr_raw_text") or "").strip())
         if not image_path or not Path(image_path).is_file():
             if already_read:
-                return {"error": "Image was removed after it was read"}
+                logged = log_matched_scans(scan_id)
+                workout_id = logged["workout_ids"].get(scan_id)
+                if workout_id or scan.get("workout_id"):
+                    return {
+                        "ocr_text": scan.get("ocr_raw_text"),
+                        "split_seconds": scan.get("detected_split_seconds"),
+                        "distance_meters": scan.get("detected_distance_meters"),
+                        "matched_username": scan.get("matched_username"),
+                        "status": scan.get("status"),
+                        "workout_id": workout_id or scan.get("workout_id"),
+                    }
+                if logged["errors"]:
+                    return {"error": logged["errors"][0]}
+                return {"error": "Image was removed after it was read, and the scan has no split to log"}
             cur.execute(
                 "UPDATE pending_whatsapp_scans "
                 "SET status='rejected', admin_notes='Image file missing', processed_at=NOW() "
@@ -572,17 +587,162 @@ def process_scan(scan_id: int) -> dict[str, Any]:
         if ocr_text.strip() and _discard_read_image(image_path):
             _clear_image_path(cur, conn, scan_id)
 
+        logged = log_matched_scans(scan_id)
         return {
             "ocr_text": ocr_text,
             "split_seconds": split_seconds,
             "distance_meters": distance_meters,
             "matched_username": matched_username,
             "status": new_status,
+            "workout_id": logged["workout_ids"].get(scan_id),
         }
 
     finally:
         try:
             cur.close()
+        except Exception:  # noqa: BLE001
+            pass
+        conn.close()
+
+
+_LA = ZoneInfo("America/Los_Angeles")
+
+
+def _session_date(value) -> date | None:
+    """Workout date in Pacific time. Stored WhatsApp timestamps are UTC."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        moment = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        return moment.astimezone(_LA).date()
+    if isinstance(value, date):
+        return value
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        moment = datetime.fromisoformat(text.replace(" ", "T"))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(_LA).date()
+
+
+def _insert_imported_workout(cur, conn, values: tuple) -> int:
+    """Insert a leaderboard row. A missing goal is allowed."""
+    statement = """
+        INSERT INTO erg_workouts (
+            username, workout_date, label, distance_meters, avg_split_seconds,
+            notes, machine, entry_status, created_at
+        ) VALUES (%s, %s, %s, %s, %s, %s, 'rower', 'accepted', %s)
+    """
+    try:
+        cur.execute(statement, values)
+    except mysql.connector.Error as err:
+        if getattr(err, "errno", None) not in (1048, 1364):
+            raise
+        conn.rollback()
+        cur.execute("ALTER TABLE erg_workouts MODIFY COLUMN goal_id INT NULL")
+        conn.commit()
+        cur.execute(statement, values)
+    return int(cur.lastrowid)
+
+
+def log_matched_scans(scan_id: int | None = None) -> dict[str, Any]:
+    """Create erg_workouts rows for matched scans that were never logged.
+
+    The leaderboard reads erg_workouts. A matched scan stays invisible until
+    this runs. The workout date is the day the photo was sent.
+    """
+    conn = get_db_connection()
+    if conn is None:
+        return {"logged": 0, "errors": ["Database unavailable"], "workout_ids": {}}
+
+    where_id = "AND s.id = %s" if scan_id is not None else ""
+    params: tuple = (scan_id,) if scan_id is not None else ()
+    logged = 0
+    errors: list[str] = []
+    workout_ids: dict[int, int] = {}
+    cur = None
+    try:
+        cur = conn.cursor(dictionary=True)
+        cur.execute(
+            f"""
+            SELECT s.id, s.matched_username, s.received_at,
+                   s.detected_split_seconds, s.detected_distance_meters
+            FROM pending_whatsapp_scans s
+            WHERE s.workout_id IS NULL
+              AND s.matched_username IS NOT NULL
+              AND s.matched_username != ''
+              AND s.detected_split_seconds IS NOT NULL
+              AND s.status != 'rejected'
+              {where_id}
+            ORDER BY s.id
+            """,
+            params,
+        )
+        rows = cur.fetchall()
+        for row in rows:
+            scan_key = int(row["id"])
+            username = row["matched_username"]
+            session_day = _session_date(row.get("received_at"))
+            if session_day is None:
+                errors.append(f"scan #{scan_key}: no message date to log")
+                continue
+            distance = row.get("detected_distance_meters")
+            distance_value = int(distance) if distance is not None else None
+            existing_id = None
+            if distance_value is not None:
+                cur.execute(
+                    """
+                    SELECT id FROM erg_workouts
+                    WHERE username = %s AND workout_date = %s
+                      AND distance_meters = %s
+                      AND (entry_status IS NULL OR entry_status != 'rejected')
+                    ORDER BY id
+                    LIMIT 1
+                    """,
+                    (username, session_day, distance_value),
+                )
+                found = cur.fetchone()
+                if found:
+                    existing_id = int(found["id"])
+            if existing_id is None:
+                try:
+                    existing_id = _insert_imported_workout(
+                        cur,
+                        conn,
+                        (
+                            username,
+                            session_day,
+                            "WhatsApp import",
+                            distance_value,
+                            float(row["detected_split_seconds"]),
+                            f"WhatsApp scan #{scan_key}",
+                            session_day,
+                        ),
+                    )
+                except mysql.connector.Error as err:
+                    conn.rollback()
+                    errors.append(f"scan #{scan_key}: {err}")
+                    continue
+            cur.execute(
+                """
+                UPDATE pending_whatsapp_scans
+                SET workout_id = %s, status = 'matched', matched_username = %s
+                WHERE id = %s AND workout_id IS NULL
+                """,
+                (existing_id, username, scan_key),
+            )
+            conn.commit()
+            workout_ids[scan_key] = existing_id
+            logged += 1
+        return {"logged": logged, "errors": errors, "workout_ids": workout_ids}
+    finally:
+        try:
+            if cur is not None:
+                cur.close()
         except Exception:  # noqa: BLE001
             pass
         conn.close()
@@ -616,11 +776,20 @@ def list_ocr_queue() -> dict[str, Any]:
         conn.close()
 
 
+def _with_logged_workouts(payload: dict[str, Any]) -> dict[str, Any]:
+    """Turn matched scans that already have a split into leaderboard workouts."""
+    logged = log_matched_scans()
+    payload["logged"] = logged["logged"]
+    payload["log_errors"] = logged["errors"]
+    return payload
+
+
 def process_all_pending() -> dict[str, Any]:
     """Link unmatched scans, then OCR every pending or stuck scan that has no text yet.
 
-    Returns processed, errors, linked, waiting, blocked, and results.
+    Returns processed, errors, linked, waiting, blocked, results, and logged.
     When boto3 is missing, no row is rewritten: the same error is not stored again.
+    Matched scans are still logged as workouts.
     """
     linked = 0
     try:
@@ -630,19 +799,19 @@ def process_all_pending() -> dict[str, Any]:
 
     queue = list_ocr_queue()
     if queue.get("error"):
-        return {
+        return _with_logged_workouts({
             "processed": 0,
             "errors": 0,
             "linked": linked,
             "waiting": 0,
             "blocked": queue["error"],
             "results": [],
-        }
+        })
 
     rows = queue["rows"]
     missing = textract_import_error()
     if missing:
-        return {
+        return _with_logged_workouts({
             "processed": 0,
             "errors": 0,
             "linked": linked,
@@ -657,7 +826,7 @@ def process_all_pending() -> dict[str, Any]:
                 }
                 for row in rows
             ],
-        }
+        })
 
     processed = 0
     errors = 0
@@ -671,14 +840,17 @@ def process_all_pending() -> dict[str, Any]:
         else:
             processed += 1
 
-    return {
+    logged_now = sum(1 for item in results if item.get("workout_id"))
+    payload = _with_logged_workouts({
         "processed": processed,
         "errors": errors,
         "linked": linked,
         "waiting": len(rows),
         "blocked": None,
         "results": results,
-    }
+    })
+    payload["logged"] = logged_now + payload["logged"]
+    return payload
 
 
 def approve_scan(
