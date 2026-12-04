@@ -629,23 +629,60 @@ def _session_date(value) -> date | None:
     return moment.astimezone(_LA).date()
 
 
+_IMPORT_COLUMNS_READY = False
+_ALWAYS_PROVIDED = {
+    "username",
+    "workout_date",
+    "label",
+    "avg_split_seconds",
+    "notes",
+    "machine",
+    "entry_status",
+    "created_at",
+}
+
+
+def _allow_empty_score_columns(cur, conn) -> None:
+    """Let an imported photo omit goal and pace fields the table marks required."""
+    global _IMPORT_COLUMNS_READY
+    if _IMPORT_COLUMNS_READY:
+        return
+    cur.execute(
+        """
+        SELECT COLUMN_NAME, COLUMN_TYPE
+        FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME = 'erg_workouts'
+          AND IS_NULLABLE = 'NO'
+          AND COLUMN_DEFAULT IS NULL
+          AND EXTRA NOT LIKE '%auto_increment%'
+        """
+    )
+    for row in cur.fetchall():
+        name = str(row["COLUMN_NAME"])
+        column_type = str(row["COLUMN_TYPE"])
+        if name in _ALWAYS_PROVIDED or not re.fullmatch(r"[A-Za-z0-9_]+", name):
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9(), ]+", column_type):
+            continue
+        cur.execute(f"ALTER TABLE erg_workouts MODIFY COLUMN `{name}` {column_type} NULL")
+    conn.commit()
+    _IMPORT_COLUMNS_READY = True
+
+
 def _insert_imported_workout(cur, conn, values: tuple) -> int:
-    """Insert a leaderboard row. A missing goal is allowed."""
-    statement = """
+    """Insert a leaderboard row. Pace and goal stay empty when the photo has neither."""
+    _allow_empty_score_columns(cur, conn)
+    cur.execute(
+        """
         INSERT INTO erg_workouts (
-            username, workout_date, label, distance_meters, avg_split_seconds,
-            notes, machine, entry_status, created_at
-        ) VALUES (%s, %s, %s, %s, %s, %s, 'rower', 'accepted', %s)
-    """
-    try:
-        cur.execute(statement, values)
-    except mysql.connector.Error as err:
-        if getattr(err, "errno", None) not in (1048, 1364):
-            raise
-        conn.rollback()
-        cur.execute("ALTER TABLE erg_workouts MODIFY COLUMN goal_id INT NULL")
-        conn.commit()
-        cur.execute(statement, values)
+            username, workout_date, label, duration_seconds, distance_meters,
+            avg_split_seconds, pace_rating, expected_split_seconds, split_delta_seconds,
+            goal_id, workout_key, notes, machine, entry_status, created_at
+        ) VALUES (%s, %s, %s, %s, %s, %s, NULL, NULL, NULL, NULL, NULL, %s, 'rower', 'accepted', %s)
+        """,
+        values,
+    )
     return int(cur.lastrowid)
 
 
@@ -692,6 +729,10 @@ def log_matched_scans(scan_id: int | None = None) -> dict[str, Any]:
                 continue
             distance = row.get("detected_distance_meters")
             distance_value = int(distance) if distance is not None else None
+            split_seconds = float(row["detected_split_seconds"])
+            duration_seconds = pacing.effective_workout_duration(
+                None, distance_value, split_seconds
+            )
             existing_id = None
             if distance_value is not None:
                 cur.execute(
@@ -717,8 +758,9 @@ def log_matched_scans(scan_id: int | None = None) -> dict[str, Any]:
                             username,
                             session_day,
                             "WhatsApp import",
+                            duration_seconds,
                             distance_value,
-                            float(row["detected_split_seconds"]),
+                            split_seconds,
                             f"WhatsApp scan #{scan_key}",
                             session_day,
                         ),
