@@ -654,8 +654,11 @@ def _allow_empty_score_columns(cur, conn) -> None:
         WHERE TABLE_SCHEMA = DATABASE()
           AND TABLE_NAME = 'erg_workouts'
           AND IS_NULLABLE = 'NO'
-          AND COLUMN_DEFAULT IS NULL
           AND EXTRA NOT LIKE '%auto_increment%'
+          AND COLUMN_NAME IN (
+              'pace_rating', 'expected_split_seconds', 'split_delta_seconds',
+              'goal_id', 'duration_seconds', 'distance_meters'
+          )
         """
     )
     for row in cur.fetchall():
@@ -663,7 +666,7 @@ def _allow_empty_score_columns(cur, conn) -> None:
         column_type = str(row["COLUMN_TYPE"])
         if name in _ALWAYS_PROVIDED or not re.fullmatch(r"[A-Za-z0-9_]+", name):
             continue
-        if not re.fullmatch(r"[A-Za-z0-9(), ]+", column_type):
+        if not re.fullmatch(r"[A-Za-z0-9(),' ]+", column_type):
             continue
         cur.execute(f"ALTER TABLE erg_workouts MODIFY COLUMN `{name}` {column_type} NULL")
     conn.commit()
@@ -679,7 +682,7 @@ def _insert_imported_workout(cur, conn, values: tuple) -> int:
             username, workout_date, label, duration_seconds, distance_meters,
             avg_split_seconds, pace_rating, expected_split_seconds, split_delta_seconds,
             goal_id, workout_key, notes, machine, entry_status, created_at
-        ) VALUES (%s, %s, %s, %s, %s, %s, NULL, NULL, NULL, NULL, NULL, %s, 'rower', 'accepted', %s)
+        ) VALUES (%s, %s, %s, %s, %s, %s, NULL, NULL, NULL, NULL, '', %s, 'rower', 'accepted', %s)
         """,
         values,
     )
