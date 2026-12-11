@@ -17,7 +17,7 @@ const INITIAL_LIMIT = parseInt(process.env.INITIAL_SCRAPE_LIMIT || '100', 10);
 const AUTO_OCR = process.env.AUTO_OCR !== '0';
 const PROJECT_ROOT = path.resolve(__dirname, '..');
 const PYTHON_BIN = process.env.PYTHON_PATH || (process.platform === 'win32' ? 'python' : 'python3');
-const RUN_OCR_SCRIPT = path.join(PROJECT_ROOT, 'run_ocr.py');
+const RUN_OCR_SCRIPT = path.join(PROJECT_ROOT, 'scripts', 'run_ocr.py');
 const LOG_FILE = path.join(__dirname, 'scraper.log');
 const LOGIN_STATUS_PATH = path.join(__dirname, 'wa_login.json');
 const LOGIN_QR_PATH = path.join(__dirname, 'wa_login.png');

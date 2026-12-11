@@ -46,7 +46,15 @@
           {% else %}—{% endif %}
         </td>
         <td style="color:var(--text-muted);font-size:0.84rem">
-          {{ workout_types[w.workout_key].header if w.workout_key in workout_types else w.workout_key }}
+          {% if is_steady_workout(dur) %}
+            Steady{% if w.label and w.label != 'WhatsApp import' %} · {{ w.label }}{% endif %}
+          {% elif w.workout_key in workout_types %}
+            {{ workout_types[w.workout_key].header }}
+          {% elif w.label and w.label != 'WhatsApp import' %}
+            {{ w.label }}
+          {% elif w.workout_key %}
+            {{ w.workout_key }}
+          {% else %}—{% endif %}
           {% if w.machine == 'skierg' %}<span class="not-counted">Not counted (SkiErg)</span>
           {% elif w.machine == 'bikeerg' %}<span class="not-counted">Not counted (BikeErg)</span>
           {% elif w.entry_status == 'rejected' %}<span class="not-counted">Rejected — not counted</span>

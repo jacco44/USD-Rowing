@@ -157,7 +157,7 @@
       <span class="mini-date">{{ w.workout_date }}</span>
       <span class="mini-split">{{ format_split(w.avg_split_seconds|float) }}<span style="font-size:0.75rem;color:var(--text-muted);font-weight:400">/500m</span></span>
       {% if is_steady_workout(dur) %}
-      <span class="mini-label steady-vol-pill">Steady · {% if dur %}{{ format_minutes(dur / 60.0) }}{% endif %}</span>
+      <span class="mini-label steady-vol-pill">Steady{% if w.label and w.label != 'WhatsApp import' %} · {{ w.label }}{% endif %}{% if dur %} · {{ format_minutes(dur / 60.0) }}{% endif %}</span>
       {% elif w.workout_key and w.workout_key in workout_types %}
       <span class="mini-label">{{ workout_types[w.workout_key].header }}</span>
       {% elif w.label %}

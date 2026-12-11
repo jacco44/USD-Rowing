@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Any
 import math
 
-BASE_DIR = Path(__file__).resolve().parent
+_HERE = Path(__file__).resolve().parent
+BASE_DIR = _HERE.parent if _HERE.name == "scripts" else _HERE
 DEFAULT_CHART_PATH = BASE_DIR / "data" / "pacing_chart.json"
 
 # Workouts longer than this are steady-state volume only (no split scoring).
@@ -485,6 +486,22 @@ def is_steady_state_workout(duration_seconds: int | float | None) -> bool:
     if duration_seconds is None:
         return False
     return float(duration_seconds) > STEADY_STATE_MIN_DURATION_SECONDS
+
+
+def streak_from_dates(days: list) -> tuple[int, object]:
+    """Streak length and the latest day, from workout dates.
+
+    Several pieces on one day count once. A gap of one missed day still
+    continues the streak. A longer gap starts it over at 1.
+    """
+    unique = sorted({day for day in days if day is not None})
+    if not unique:
+        return 0, None
+    streak = 1
+    for previous, current in zip(unique, unique[1:]):
+        gap = (current - previous).days
+        streak = streak + 1 if gap <= 2 else 1
+    return streak, unique[-1]
 
 
 def workout_scoring_fields(

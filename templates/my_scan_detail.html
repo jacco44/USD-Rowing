@@ -88,6 +88,12 @@
       <label class="field">
         <span class="field-label">Workout type</span>
         <select name="workout_key">
+          <option value="" {% if not form.workout_key %}selected{% endif %}>
+            {% if form.label and form.label != 'WhatsApp import' %}{{ form.label }} — not a chart column{% else %}Not a chart column{% endif %}
+          </option>
+          {% if form.workout_key and form.workout_key not in workout_types %}
+          <option value="{{ form.workout_key }}" selected>{{ form.label or form.workout_key }}</option>
+          {% endif %}
           {% for key, meta in workout_types.items() %}
           <option value="{{ key }}" {% if key == form.workout_key %}selected{% endif %}>
             {{ meta.header }} · Zone {{ meta.zone }}

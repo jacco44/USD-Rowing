@@ -9,8 +9,8 @@ import mysql.connector
 from flask import flash, redirect, render_template, request, send_file, session, url_for
 
 import competition
-import pacing
-from database import get_db_connection
+from scripts import pacing
+from scripts.database import get_db_connection
 
 
 def init_competition(app, login_required, admin_required) -> None:

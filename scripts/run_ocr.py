@@ -9,10 +9,10 @@ Prints one line per scan. Exit code is 1 when a scan fails or OCR cannot start.
 import sys
 from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).resolve().parent
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-import ocr_processor  # noqa: E402
+from scripts import ocr_processor  # noqa: E402
 
 
 def _print_result(scan_id: int, result: dict) -> None:
@@ -25,12 +25,14 @@ def _print_result(scan_id: int, result: dict) -> None:
         return
     split = result.get("split_seconds")
     distance = result.get("distance_meters")
+    piece = result.get("piece_label") or result.get("workout_key") or ""
     user = result.get("matched_username") or "no match"
     workout = result.get("workout_id")
     logged = f" workout=#{workout}" if workout else ""
+    piece_note = f" piece={piece}" if piece else ""
     print(
         f"scan #{scan_id}: status={result.get('status')} split={split} "
-        f"distance={distance} user={user}{logged}"
+        f"distance={distance}{piece_note} user={user}{logged}"
     )
 
 

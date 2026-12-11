@@ -18,9 +18,8 @@ import mysql.connector
 from flask import Flask, flash, g, jsonify, redirect, render_template, request, send_file, session, url_for
 from werkzeug.security import check_password_hash, generate_password_hash
 
-import ocr_processor
-import pacing
-from database import get_db_connection
+from scripts import ocr_processor, pacing
+from scripts.database import get_db_connection
 
 
 def verify_password(stored: str | None, provided: str) -> bool:
@@ -1257,66 +1256,21 @@ def _ensure_streak_columns(conn) -> None:
 
 
 def _update_streak(conn, username: str, workout_date_str: str) -> int:
-    """Increment (or maintain) the streak after a workout on workout_date_str.
+    """Rebuild the streak from every logged day.
 
-    Rules:
-    - Same day as last workout   → no change.
-    - 1-day gap                  → streak + 1.
-    - 2-day gap (forgiveness)    → streak + 1.
-    - 3+ day gap                 → reset to 1.
-
-    Returns the resulting streak count.
+    Same calendar day counts once. A gap of one missed day still continues.
+    A longer gap starts the streak over. Imported screenshots count, including
+    days logged before this save. workout_date_str is the day just written.
     """
     _ensure_streak_columns(conn)
     try:
-        workout_date = date.fromisoformat(workout_date_str)
+        date.fromisoformat(workout_date_str)
     except (ValueError, TypeError):
-        workout_date = date.today()
-
+        pass
     try:
-        cur = conn.cursor(dictionary=True)
-        cur.execute(
-            "SELECT streak_count, streak_last_workout_date "
-            "FROM rowing_users WHERE username = %s",
-            (username,),
-        )
-        row = cur.fetchone()
-        cur.close()
+        return ocr_processor.recompute_streak(conn, username)
     except mysql.connector.Error:
         return 0
-
-    if not row:
-        return 0
-
-    current_streak = int(row["streak_count"] or 0)
-    last_date = row["streak_last_workout_date"]  # datetime.date or None
-
-    if last_date is None:
-        new_streak = 1
-        new_date = workout_date
-    elif workout_date <= last_date:
-        # Same day or retroactive — no streak change
-        return current_streak
-    else:
-        days_diff = (workout_date - last_date).days
-        new_streak = current_streak + 1 if days_diff <= 2 else 1
-        new_date = workout_date
-
-    try:
-        cur = conn.cursor()
-        cur.execute(
-            "UPDATE rowing_users "
-            "SET streak_count = %s, streak_last_workout_date = %s "
-            "WHERE username = %s",
-            (new_streak, new_date, username),
-        )
-        conn.commit()
-        cur.close()
-    except mysql.connector.Error:
-        conn.rollback()
-        return current_streak
-
-    return new_streak
 
 
 def _streak_tier(count: int) -> str:
@@ -2859,7 +2813,7 @@ def my_scan_detail(scan_id):
 
     if request.method == "POST":
         split_raw = (request.form.get("avg_split") or "").strip()
-        workout_key = (request.form.get("workout_key") or default_key).strip()
+        workout_key = (request.form.get("workout_key") or "").strip()
         goal_id_raw = (request.form.get("goal_id") or "").strip()
         workout_date = request.form.get("workout_date") or date.today().isoformat()
         dist_raw = (request.form.get("distance_meters") or "").strip()
@@ -2878,18 +2832,28 @@ def my_scan_detail(scan_id):
         distance_meters = int(dist_raw) if dist_raw.isdigit() else None
         duration_seconds = int(dur_raw) if dur_raw.isdigit() else None
 
-        if workout_key not in workout_types:
-            workout_key = default_key
+        if workout_key and workout_key not in workout_types and not re.fullmatch(r"[A-Za-z0-9:./_-]{1,64}", workout_key):
+            workout_key = ""
 
         try:
             cur = conn.cursor()
+            ocr_processor.ensure_scan_reading_columns(cur, conn)
             cur.execute(
                 """
                 UPDATE pending_whatsapp_scans
-                SET detected_split_seconds = %s, detected_distance_meters = %s
+                SET detected_split_seconds = %s, detected_distance_meters = %s,
+                    detected_duration_seconds = %s, detected_piece_label = %s,
+                    detected_workout_key = %s
                 WHERE id = %s
                 """,
-                (split_seconds, distance_meters, scan_id),
+                (
+                    split_seconds,
+                    distance_meters,
+                    duration_seconds,
+                    label,
+                    workout_key or None,
+                    scan_id,
+                ),
             )
             conn.commit()
             cur.close()
@@ -2954,7 +2918,7 @@ def my_scan_detail(scan_id):
         "avg_split": "",
         "distance_meters": "",
         "duration_seconds": "",
-        "workout_key": default_key,
+        "workout_key": "",
         "goal_id": "",
         "workout_date": date.today().isoformat(),
         "label": "",
@@ -2963,7 +2927,7 @@ def my_scan_detail(scan_id):
         form["avg_split"] = pacing.format_split(float(workout["avg_split_seconds"]))
         form["distance_meters"] = workout.get("distance_meters") or ""
         form["duration_seconds"] = workout.get("duration_seconds") or ""
-        form["workout_key"] = workout.get("workout_key") or default_key
+        form["workout_key"] = workout.get("workout_key") or ""
         form["goal_id"] = workout.get("goal_id") or ""
         wd = workout.get("workout_date")
         form["workout_date"] = wd.isoformat() if hasattr(wd, "isoformat") else str(wd)[:10]
@@ -2972,6 +2936,9 @@ def my_scan_detail(scan_id):
         if scan.get("detected_split_seconds") is not None:
             form["avg_split"] = pacing.format_split(float(scan["detected_split_seconds"]))
         form["distance_meters"] = scan.get("detected_distance_meters") or ""
+        form["duration_seconds"] = scan.get("detected_duration_seconds") or ""
+        form["workout_key"] = scan.get("detected_workout_key") or ""
+        form["label"] = scan.get("detected_piece_label") or ""
         recv = scan.get("received_at")
         if recv:
             form["workout_date"] = recv.strftime("%Y-%m-%d") if hasattr(recv, "strftime") else str(recv)[:10]
@@ -3762,12 +3729,15 @@ def admin_scan_approve(scan_id):
             f"{format_minutes((result.get('duration_seconds') or 0) / 60.0)} toward weekly target.",
             "success",
         )
-    else:
+    elif result.get("expected") is not None:
         flash(
             f"Workout logged for {username} — target split "
             f"{pacing.format_split(result['expected'])} ({result.get('rating')} vs chart).",
             "success",
         )
+    else:
+        piece = label or workout_key or "workout"
+        flash(f"Workout logged for {username} — {piece}.", "success")
     return redirect(url_for("admin_scans"))
 
 

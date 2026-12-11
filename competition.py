@@ -99,7 +99,7 @@ def workout_name(key: str | None, config: dict | None = None) -> str:
         if row.get("key") == key:
             return row.get("name") or key
     try:
-        import pacing
+        from scripts import pacing
 
         meta = (pacing.load_chart().get("workout_types") or {}).get(key) or {}
         if meta.get("header"):

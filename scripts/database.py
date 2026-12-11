@@ -10,7 +10,8 @@ from pathlib import Path
 import mysql.connector
 import os
 
-BASE_DIR = Path(__file__).resolve().parent
+_HERE = Path(__file__).resolve().parent
+BASE_DIR = _HERE.parent if _HERE.name == "scripts" else _HERE
 
 
 def _load_env_file(path: Path) -> None:
@@ -48,7 +49,7 @@ _load_env_file(BASE_DIR / "wa_scraper" / ".env")
 
 
 def connection_config() -> dict:
-    port_raw = _setting("DB_PORT", "DOSQL_PORT", default="3306")
+    port_raw = _setting("DB_PORT", "DOSQL_PORT", default="25060")
     config = {
         "user": _setting("DB_USER", "DOSQL_USER"),
         "password": _setting("DB_PASSWORD", "DOSQL_PASSWORD", default=""),

@@ -148,6 +148,12 @@
         </span>
       </div>
       <div class="meta-item">
+        <span class="meta-key">Piece</span>
+        <span class="meta-val">
+          {{ scan.detected_piece_label or scan.detected_workout_key or '—' }}
+        </span>
+      </div>
+      <div class="meta-item">
         <span class="meta-key">Distance</span>
         <span class="meta-val">
           {% if scan.detected_distance_meters %}{{ scan.detected_distance_meters }} m{% else %}—{% endif %}
@@ -230,6 +236,7 @@
             name="duration_seconds"
             id="approve-duration"
             placeholder="2700"
+            value="{{ scan.detected_duration_seconds or '' }}"
             min="60"
             max="21600"
             style="width:100%"
@@ -242,6 +249,14 @@
         <div class="field">
           <label class="field-label" for="approve-type">Workout type</label>
           <select name="workout_key" id="approve-type" style="width:100%">
+            <option value="" {% if not scan.detected_workout_key %}selected{% endif %}>
+              {% if scan.detected_piece_label %}{{ scan.detected_piece_label }} — not a chart column{% else %}Not a chart column{% endif %}
+            </option>
+            {% if scan.detected_workout_key and scan.detected_workout_key not in workout_types %}
+            <option value="{{ scan.detected_workout_key }}" selected>
+              {{ scan.detected_piece_label or scan.detected_workout_key }}
+            </option>
+            {% endif %}
             {% for key, wt in workout_types.items() %}
             <option value="{{ key }}"
               {% if key == scan.detected_workout_key %}selected{% endif %}>
@@ -270,6 +285,7 @@
               name="label"
               id="approve-label"
               placeholder="e.g. Steady state"
+              value="{{ scan.detected_piece_label or '' }}"
               style="width:100%"
             >
           </div>

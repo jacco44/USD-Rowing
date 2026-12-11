@@ -12,7 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from database import get_db_connection
+from scripts.database import get_db_connection
 
 conn = get_db_connection()
 if conn is None:
