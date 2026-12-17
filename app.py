@@ -1,16 +1,20 @@
 """Serve the USD-Rowing login page with MySQL-backed authentication."""
 
+import hashlib
 import json
 import os
 import re
 import secrets
 import shutil
 import signal
+import smtplib
+import ssl
 import subprocess
 import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 from datetime import date as date_class  # alias used in goals_list for clarity
+from email.message import EmailMessage
 from functools import wraps
 from pathlib import Path
 
@@ -35,6 +39,123 @@ def verify_password(stored: str | None, provided: str) -> bool:
 
 USD_EMAIL_SUFFIX = "@sandiego.edu"
 MIN_PASSWORD_LENGTH = 8
+RESET_TOKEN_HOURS = 1
+RESET_TOKEN_MAX_PER_HOUR = 3
+RESET_SENT_MESSAGE = (
+    "If that USD email has an account, a reset link is on its way. It expires in one hour."
+)
+_password_reset_table_ready = False
+
+
+def _password_rule_error(password: str, confirm: str) -> str | None:
+    if len(password) < MIN_PASSWORD_LENGTH:
+        return f"Password must be at least {MIN_PASSWORD_LENGTH} characters."
+    if password != confirm:
+        return "Passwords do not match."
+    return None
+
+
+def _hash_reset_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _utc_now_naive() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _naive_utc(value: datetime) -> datetime:
+    if value.tzinfo is not None:
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
+def smtp_mail_enabled() -> bool:
+    return bool(os.environ.get("SMTP_HOST", "").strip())
+
+
+def _ensure_password_reset_table(conn) -> None:
+    """Store only a hash of each reset link, never the link itself."""
+    global _password_reset_table_ready
+    if _password_reset_table_ready:
+        return
+    cur = conn.cursor()
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS password_reset_tokens (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            username VARCHAR(255) NOT NULL,
+            token_hash CHAR(64) NOT NULL,
+            expires_at DATETIME NOT NULL,
+            used_at DATETIME NULL,
+            created_at DATETIME NOT NULL,
+            UNIQUE KEY uq_password_reset_token (token_hash),
+            KEY idx_password_reset_user (username, created_at)
+        )
+        """
+    )
+    conn.commit()
+    cur.close()
+    _password_reset_table_ready = True
+
+
+def _reset_email_url(token: str) -> str:
+    configured = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if configured:
+        return f"{configured}{url_for('reset_password', token=token)}"
+    return url_for("reset_password", token=token, _external=True)
+
+
+def _send_password_reset_email(to_addr: str, reset_url: str) -> None:
+    host = os.environ.get("SMTP_HOST", "").strip()
+    if not host:
+        raise RuntimeError("SMTP is not configured")
+    port = int(os.environ.get("SMTP_PORT", "587"))
+    user = os.environ.get("SMTP_USER", "").strip()
+    password = os.environ.get("SMTP_PASSWORD", "")
+    sender = os.environ.get("SMTP_FROM", "").strip() or user
+    if not sender:
+        raise RuntimeError("Set SMTP_FROM or SMTP_USER so reset email has a sender.")
+    use_ssl = os.environ.get("SMTP_USE_SSL", "").strip().lower() in {"1", "true", "yes"}
+    use_tls = os.environ.get("SMTP_USE_TLS", "1").strip().lower() not in {"0", "false", "no"}
+
+    message = EmailMessage()
+    message["Subject"] = "Reset your USD Men's Rowing password"
+    message["From"] = sender
+    message["To"] = to_addr
+    message.set_content(
+        "A password reset was requested for your USD Men's Rowing account.\n\n"
+        "Open this link within one hour to choose a new password:\n"
+        f"{reset_url}\n\n"
+        "If you did not request this, you can ignore this email. "
+        "Your password will stay the same.\n"
+    )
+
+    if use_ssl:
+        with smtplib.SMTP_SSL(host, port, timeout=20, context=ssl.create_default_context()) as smtp:
+            if user:
+                smtp.login(user, password)
+            smtp.send_message(message)
+        return
+
+    with smtplib.SMTP(host, port, timeout=20) as smtp:
+        smtp.ehlo()
+        if use_tls:
+            smtp.starttls(context=ssl.create_default_context())
+            smtp.ehlo()
+        if user:
+            smtp.login(user, password)
+        smtp.send_message(message)
+
+
+def _save_password(cur, username: str, password: str) -> None:
+    cur.execute(
+        "UPDATE rowing_users SET password = %s WHERE username = %s",
+        (generate_password_hash(password), username),
+    )
+    if cur.rowcount != 1:
+        raise ValueError("Password was not updated.")
+
+
 # Typical %max-HR zone ceilings for max HR ~190 (college-aged athlete); users can edit.
 DEFAULT_HR_ZONE_MAX_BPM = (114, 133, 152, 171, 190)
 REGISTER_TEMPLATE_CTX = {
@@ -67,6 +188,7 @@ app.jinja_env.globals["format_minutes"] = format_minutes
 app.jinja_env.globals["format_pace_score"] = pacing.format_pace_score
 app.jinja_env.globals["is_steady_workout"] = pacing.is_steady_state_workout
 app.jinja_env.globals["effective_workout_duration"] = pacing.effective_workout_duration
+app.jinja_env.globals["min_password_length"] = MIN_PASSWORD_LENGTH
 
 COXSWAIN_WEEKLY_TARGET = 5
 
@@ -1349,6 +1471,202 @@ def login():
         return redirect(url_for("dashboard"))
 
     return render_template("login.html")
+
+
+@app.route("/forgot-password", methods=["GET", "POST"])
+def forgot_password():
+    mail_on = smtp_mail_enabled()
+
+    def page(status: int = 200):
+        return render_template("forgot_password.html", mail_enabled=mail_on), status
+
+    if request.method == "GET":
+        return page()
+
+    username = request.form.get("username", "").strip()
+    if not is_valid_usd_email(username):
+        flash("Enter the @sandiego.edu email on the account.", "error")
+        return page(400)
+
+    if not mail_on:
+        flash(
+            "Password reset email is not set up on this server. Ask an admin to set a new password for you.",
+            "error",
+        )
+        return page(503)
+
+    conn = get_db_connection()
+    if conn is None:
+        flash("Unable to reach the database. Please try again later.", "error")
+        return page(503)
+
+    try:
+        _ensure_password_reset_table(conn)
+        cur = conn.cursor(dictionary=True)
+        cur.execute(
+            "SELECT username FROM rowing_users WHERE LOWER(username) = LOWER(%s)",
+            (username.lower(),),
+        )
+        row = cur.fetchone()
+        if not row:
+            cur.close()
+            flash(RESET_SENT_MESSAGE, "success")
+            return page()
+
+        account = row["username"]
+        now = _utc_now_naive()
+        cur.execute(
+            """
+            SELECT COUNT(*) AS n
+            FROM password_reset_tokens
+            WHERE username = %s AND created_at > %s
+            """,
+            (account, now - timedelta(hours=1)),
+        )
+        recent = cur.fetchone()
+        if recent and int(recent["n"]) >= RESET_TOKEN_MAX_PER_HOUR:
+            cur.close()
+            flash(RESET_SENT_MESSAGE, "success")
+            return page()
+
+        token = secrets.token_urlsafe(32)
+        token_hash = _hash_reset_token(token)
+        cur.execute(
+            """
+            UPDATE password_reset_tokens
+            SET used_at = %s
+            WHERE username = %s AND used_at IS NULL
+            """,
+            (now, account),
+        )
+        cur.execute(
+            """
+            INSERT INTO password_reset_tokens (username, token_hash, expires_at, created_at)
+            VALUES (%s, %s, %s, %s)
+            """,
+            (account, token_hash, now + timedelta(hours=RESET_TOKEN_HOURS), now),
+        )
+        conn.commit()
+        cur.close()
+        try:
+            _send_password_reset_email(account, _reset_email_url(token))
+        except (OSError, smtplib.SMTPException, RuntimeError, ValueError) as err:
+            print(f"Password reset email error: {type(err).__name__}")
+            try:
+                cleanup = conn.cursor()
+                cleanup.execute(
+                    "UPDATE password_reset_tokens SET used_at = %s WHERE token_hash = %s",
+                    (_utc_now_naive(), token_hash),
+                )
+                conn.commit()
+                cleanup.close()
+            except mysql.connector.Error as cleanup_err:
+                conn.rollback()
+                print(f"Password reset cleanup error: {cleanup_err}")
+            flash(
+                "Could not send the reset email. Ask an admin to set a new password for you.",
+                "error",
+            )
+            return page(502)
+    except mysql.connector.Error as err:
+        conn.rollback()
+        print(f"Password reset error: {err}")
+        flash("Could not start a password reset. Please try again.", "error")
+        return page(500)
+    finally:
+        conn.close()
+
+    flash(RESET_SENT_MESSAGE, "success")
+    return page()
+
+
+@app.route("/reset-password/<token>", methods=["GET", "POST"])
+def reset_password(token: str):
+    if not token or len(token) > 200:
+        return render_template("reset_password.html", token_valid=False), 400
+
+    conn = get_db_connection()
+    if conn is None:
+        flash("Unable to reach the database. Please try again later.", "error")
+        return render_template("reset_password.html", token_valid=False), 503
+
+    try:
+        _ensure_password_reset_table(conn)
+        cur = conn.cursor(dictionary=True)
+        cur.execute(
+            """
+            SELECT username, expires_at, used_at
+            FROM password_reset_tokens
+            WHERE token_hash = %s
+            FOR UPDATE
+            """,
+            (_hash_reset_token(token),),
+        )
+        row = cur.fetchone()
+        now = _utc_now_naive()
+        valid = bool(
+            row
+            and row["used_at"] is None
+            and row["expires_at"] is not None
+            and _naive_utc(row["expires_at"]) >= now
+        )
+        if not valid:
+            conn.rollback()
+            cur.close()
+            if request.method == "POST":
+                flash("This reset link is invalid or has expired. Request a new one.", "error")
+            return render_template("reset_password.html", token_valid=False), 400
+
+        if request.method == "GET":
+            conn.rollback()
+            cur.close()
+            return render_template("reset_password.html", token_valid=True)
+
+        password = request.form.get("password", "")
+        confirm = request.form.get("password_confirm", "")
+        rule_error = _password_rule_error(password, confirm)
+        if rule_error:
+            conn.rollback()
+            cur.close()
+            flash(rule_error, "error")
+            return render_template("reset_password.html", token_valid=True), 400
+
+        cur.execute(
+            """
+            UPDATE password_reset_tokens
+            SET used_at = %s
+            WHERE token_hash = %s AND used_at IS NULL
+            """,
+            (now, _hash_reset_token(token)),
+        )
+        if cur.rowcount != 1:
+            conn.rollback()
+            cur.close()
+            flash("This reset link is invalid or has expired. Request a new one.", "error")
+            return render_template("reset_password.html", token_valid=False), 400
+
+        _save_password(cur, row["username"], password)
+        cur.execute(
+            """
+            UPDATE password_reset_tokens
+            SET used_at = %s
+            WHERE username = %s AND used_at IS NULL
+            """,
+            (now, row["username"]),
+        )
+        conn.commit()
+        cur.close()
+    except (mysql.connector.Error, ValueError) as err:
+        conn.rollback()
+        print(f"Password reset confirm error: {err}")
+        flash("Could not save the new password. Please try again.", "error")
+        return render_template("reset_password.html", token_valid=True), 500
+    finally:
+        conn.close()
+
+    session.clear()
+    flash("Password updated. Sign in with the new password.", "success")
+    return redirect(url_for("login"))
 
 
 @app.route("/register", methods=["GET", "POST"])
@@ -3353,6 +3671,73 @@ def coxswain_unverify_workout(workout_id: int):
         conn.close()
 
     return redirect(redirect_to)
+
+
+@app.route("/admin/password", methods=["GET", "POST"])
+@admin_required
+def admin_set_password():
+    """Replace a password with a new hash. The previous password cannot be read back."""
+    if request.method == "GET":
+        return render_template("admin_set_password.html", mail_enabled=smtp_mail_enabled())
+
+    username = request.form.get("username", "").strip()
+    password = request.form.get("password", "")
+    confirm = request.form.get("password_confirm", "")
+    if not is_valid_usd_email(username):
+        flash("Enter the rower's @sandiego.edu email.", "error")
+        return render_template("admin_set_password.html", mail_enabled=smtp_mail_enabled()), 400
+    rule_error = _password_rule_error(password, confirm)
+    if rule_error:
+        flash(rule_error, "error")
+        return render_template("admin_set_password.html", mail_enabled=smtp_mail_enabled()), 400
+
+    conn = get_db_connection()
+    if conn is None:
+        flash("Unable to reach the database. Please try again later.", "error")
+        return render_template("admin_set_password.html", mail_enabled=smtp_mail_enabled()), 503
+
+    try:
+        try:
+            _ensure_password_reset_table(conn)
+        except mysql.connector.Error as token_err:
+            conn.rollback()
+            print(f"Password reset token table error: {token_err}")
+        cur = conn.cursor(dictionary=True)
+        cur.execute(
+            "SELECT username FROM rowing_users WHERE LOWER(username) = LOWER(%s)",
+            (username.lower(),),
+        )
+        row = cur.fetchone()
+        if not row:
+            cur.close()
+            flash("No account uses that email.", "error")
+            return render_template("admin_set_password.html", mail_enabled=smtp_mail_enabled()), 404
+        _save_password(cur, row["username"], password)
+        now = _utc_now_naive()
+        if _password_reset_table_ready:
+            cur.execute(
+                """
+                UPDATE password_reset_tokens
+                SET used_at = %s
+                WHERE username = %s AND used_at IS NULL
+                """,
+                (now, row["username"]),
+            )
+        conn.commit()
+        cur.close()
+    except (mysql.connector.Error, ValueError) as err:
+        conn.rollback()
+        print(f"Admin password update error: {err}")
+        flash("Could not update that password.", "error")
+        return render_template("admin_set_password.html", mail_enabled=smtp_mail_enabled()), 500
+    finally:
+        conn.close()
+
+    flash(
+        f"New password saved for {row['username']}. Share it with them directly. The previous password no longer works.",
+        "success",
+    )
+    return redirect(url_for("admin_set_password"))
 
 
 # ── Admin — WhatsApp scan queue ──────────────────────────────────────────────
