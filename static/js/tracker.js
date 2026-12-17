@@ -218,7 +218,26 @@
         active = a;
       }
     });
-    if (active) active.classList.add('nav-active');
+    if (active) {
+      active.classList.add('nav-active');
+      var menu = active.closest('.nav-drop');
+      if (menu) menu.classList.add('is-current');
+    }
+  }
+
+  function initNavMenus() {
+    document.addEventListener('click', function (e) {
+      if (e.target.closest('.nav-drop')) return;
+      document.querySelectorAll('.app-nav .nav-drop[open]').forEach(function (drop) {
+        drop.open = false;
+      });
+    });
+    document.addEventListener('keydown', function (e) {
+      if (e.key !== 'Escape') return;
+      document.querySelectorAll('.app-nav .nav-drop[open]').forEach(function (drop) {
+        drop.open = false;
+      });
+    });
   }
 
   // ── Init ───────────────────────────────────────────────────────────────────
@@ -228,5 +247,6 @@
     initFlashes();
     initEntrances();
     markActiveNav();
+    initNavMenus();
   });
 })();

@@ -111,6 +111,125 @@ body.app-shell::before {
   opacity: 0.65;
 }
 
+.app-nav a,
+.app-nav .nav-drop > summary {
+  white-space: nowrap;
+}
+
+.app-nav a.nav-team {
+  color: #38bdf8;
+  border-color: rgba(56, 189, 248, 0.35);
+  background: rgba(56, 189, 248, 0.1);
+}
+
+.app-nav a.nav-team:hover,
+.app-nav a.nav-team.nav-active {
+  color: #7dd3fc;
+  background: rgba(56, 189, 248, 0.18);
+  border-color: rgba(56, 189, 248, 0.5);
+}
+
+.nav-drop {
+  position: relative;
+}
+
+.app-nav .nav-drop > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  list-style: none;
+  cursor: pointer;
+  color: rgba(255, 255, 255, 0.85);
+  font-size: 0.88rem;
+  font-weight: 600;
+  padding: 0.35rem 0.7rem;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.app-nav .nav-drop > summary::-webkit-details-marker {
+  display: none;
+}
+
+.app-nav .nav-drop > summary::after {
+  content: "▾";
+  font-size: 0.72rem;
+  line-height: 1;
+  opacity: 0.8;
+}
+
+.app-nav .nav-drop > summary:hover,
+.app-nav .nav-drop[open] > summary,
+.app-nav .nav-drop.is-current > summary {
+  background: rgba(59, 130, 246, 0.18);
+  border-color: rgba(59, 130, 246, 0.35);
+  color: #93c5fd;
+}
+
+.app-nav .nav-drop > summary:focus-visible {
+  outline: 2px solid #93c5fd;
+  outline-offset: 2px;
+}
+
+.app-nav .nav-drop-admin > summary {
+  color: #f59e0b;
+  border-color: rgba(245, 158, 11, 0.35);
+  background: rgba(245, 158, 11, 0.1);
+}
+
+.app-nav .nav-drop-admin > summary:hover,
+.app-nav .nav-drop-admin[open] > summary,
+.app-nav .nav-drop-admin.is-current > summary {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(245, 158, 11, 0.5);
+}
+
+.app-nav .nav-drop-admin > summary:focus-visible {
+  outline-color: #fbbf24;
+}
+
+.nav-drop-menu {
+  position: absolute;
+  top: calc(100% + 0.4rem);
+  left: 0;
+  z-index: 30;
+  min-width: 11.5rem;
+  padding: 0.35rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  background: rgba(8, 14, 28, 0.96);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 12px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+}
+
+.nav-drop-end .nav-drop-menu {
+  left: auto;
+  right: 0;
+}
+
+.app-nav .nav-drop-menu a {
+  display: block;
+  border-radius: 8px;
+  padding: 0.45rem 0.7rem;
+}
+
+.app-nav .nav-drop-menu a.nav-admin {
+  color: #fbbf24;
+}
+
+.app-nav .nav-drop-menu a.nav-admin:hover,
+.app-nav .nav-drop-menu a.nav-admin.nav-active {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.4);
+}
+
 .app-main {
   position: relative;
   z-index: 2;
@@ -1262,8 +1381,21 @@ body.app-shell::before {
   }
 
   .app-nav {
+    position: relative;
     width: 100%;
     justify-content: flex-start;
+  }
+
+  .nav-drop {
+    position: static;
+  }
+
+  .nav-drop-menu,
+  .nav-drop-end .nav-drop-menu {
+    left: 0.25rem;
+    right: auto;
+    top: calc(100% + 0.35rem);
+    max-width: calc(100vw - 1.5rem);
   }
 
   .goal-grid {
