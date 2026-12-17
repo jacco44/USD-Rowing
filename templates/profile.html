@@ -93,41 +93,6 @@
   </form>
 </div>
 
-<section class="form-panel glass" style="margin-top:1.25rem">
-  <h2 style="font-size:1.05rem;margin:0 0 0.4rem">Load past workouts</h2>
-  <p style="font-size:0.85rem;color:var(--text-muted);line-height:1.5;margin:0 0 1rem">
-    Scan the Workouts chat for screenshots sent from your number only.
-    Other people's messages are left out.
-  </p>
-  {% if not current_phone %}
-  <p style="font-size:0.85rem;color:var(--text-muted)">Save your WhatsApp number above before starting a scan.</p>
-  {% else %}
-  {% set show_scan_link = true %}
-  {% include "_private_scan_status.html" %}
-  <form method="post" action="{{ url_for('profile_private_scan') }}" style="margin-top:1rem">
-    <div class="field">
-      <label class="field-label" for="scan_weeks">How far back</label>
-      <select name="weeks" id="scan_weeks" style="width:100%">
-        {% for weeks in scan_week_choices %}
-        <option value="{{ weeks }}" {% if weeks == 2 %}selected{% endif %}>
-          {{ weeks }} week{{ 's' if weeks != 1 else '' }}
-        </option>
-        {% endfor %}
-      </select>
-      <p style="font-size:0.78rem;color:var(--text-muted);margin-top:0.4rem;line-height:1.45;">
-        Uses <strong style="color:rgba(255,255,255,0.75)">{{ current_phone }}</strong>.
-        This page keeps updating while the scan runs.
-      </p>
-    </div>
-    <div class="form-actions">
-      <button type="submit" class="btn-primary" id="private-scan-submit" {% if scan_state.busy %}disabled{% endif %}>
-        Scan my number
-      </button>
-    </div>
-  </form>
-  {% endif %}
-</section>
-
 <script>
   (function () {
     var coxRadios = document.querySelectorAll('#profile-form input[name="is_coxswain"]');

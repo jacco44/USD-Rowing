@@ -43,17 +43,9 @@
       <button type="submit" class="btn-sm btn-muted">Set status to logged out</button>
     </form>
   </div>
-  <p class="page-sub" style="margin:0.55rem 0 0">Restart and Sign in again are the only buttons that start a browser. Restart keeps the saved login. Sign in again drops it and shows a new QR code. Queued scans and the group scrape wait for the scraper that is already signed in. Set status to logged out corrects a status file that still says logged in after the process has stopped.</p>
+  <p class="page-sub" style="margin:0.55rem 0 0">Restart and Sign in again are the only buttons that start a browser. Restart keeps the saved login. Sign in again drops it and shows a new QR code. The workouts group scrape waits for the scraper that is already signed in. Personal scan requests are turned off. Set status to logged out corrects a status file that still says logged in after the process has stopped.</p>
 
   <div class="wa-actions" style="margin-top:0.9rem">
-    <form method="post" action="{{ url_for('admin_whatsapp_run') }}">
-      <input type="hidden" name="action" value="wake">
-      <button type="submit" class="btn-sm btn-edit">Run queued scans</button>
-    </form>
-    <form method="post" action="{{ url_for('admin_whatsapp_run') }}">
-      <input type="hidden" name="action" value="requeue">
-      <button type="submit" class="btn-sm btn-edit">Requeue failed scans</button>
-    </form>
     <form method="post" action="{{ url_for('admin_whatsapp_run') }}">
       <input type="hidden" name="action" value="group">
       <button type="submit" class="btn-sm btn-muted">Scrape the workouts group</button>
@@ -76,7 +68,6 @@
           <th>Weeks</th>
           <th>Status</th>
           <th>Result</th>
-          <th></th>
         </tr>
       </thead>
       <tbody id="wa-scans">
@@ -88,18 +79,9 @@
           <td>{{ scan.weeks }}</td>
           <td>{{ scan.status }}</td>
           <td>{{ scan.note or scan.saved_count }}</td>
-          <td>
-            {% if scan.status in ('error', 'running') %}
-            <form method="post" action="{{ url_for('admin_whatsapp_run') }}">
-              <input type="hidden" name="action" value="requeue_one">
-              <input type="hidden" name="scan_id" value="{{ scan.id }}">
-              <button type="submit" class="btn-sm btn-edit">Queue again</button>
-            </form>
-            {% endif %}
-          </td>
         </tr>
         {% else %}
-        <tr><td colspan="7">{{ wa.scans_error or 'No scan requests yet.' }}</td></tr>
+        <tr><td colspan="6">{{ wa.scans_error or 'No scan requests yet.' }}</td></tr>
         {% endfor %}
       </tbody>
     </table>
@@ -150,20 +132,14 @@
       scansKey = key;
       if (!rows || !rows.length) {
         var empty = (scansError && scansError.textContent) ? scansError.textContent : 'No scan requests yet.';
-        scansBody.innerHTML = '<tr><td colspan="7">' + esc(empty) + '</td></tr>';
+        scansBody.innerHTML = '<tr><td colspan="6">' + esc(empty) + '</td></tr>';
         return;
       }
       scansBody.innerHTML = rows.map(function (scan) {
-        var again = (scan.status === 'error' || scan.status === 'running')
-          ? '<form method="post" action="' + esc(runUrl) + '">'
-            + '<input type="hidden" name="action" value="requeue_one">'
-            + '<input type="hidden" name="scan_id" value="' + esc(scan.id) + '">'
-            + '<button type="submit" class="btn-sm btn-edit">Queue again</button></form>'
-          : '';
         return '<tr><td>' + esc(scan.when) + '</td><td>' + esc(scan.username)
           + '</td><td>' + esc(scan.phone) + '</td><td>' + esc(scan.weeks)
           + '</td><td>' + esc(scan.status) + '</td><td>' + esc(scan.note || scan.saved_count)
-          + '</td><td>' + again + '</td></tr>';
+          + '</td></tr>';
       }).join('');
     }
 

@@ -991,6 +991,41 @@ def _recent_private_scans(limit: int = 20) -> tuple[list, str]:
         conn.close()
 
 
+def _cancel_queued_private_scans() -> int:
+    """Drop personal scan requests so they cannot take over the group scrape."""
+    conn = get_db_connection()
+    if conn is None:
+        return 0
+    try:
+        _ensure_private_scan_table(conn)
+        cur = conn.cursor()
+        cur.execute(
+            """
+            UPDATE private_scan_requests
+            SET status = 'error',
+                note = 'Personal scan requests are turned off.',
+                finished_at = COALESCE(finished_at, NOW())
+            WHERE status = 'queued'
+            """
+        )
+        changed = int(cur.rowcount) if cur.rowcount and cur.rowcount > 0 else 0
+        conn.commit()
+        cur.close()
+        if changed:
+            print(f"Cancelled {changed} queued personal scan(s).")
+        return changed
+    except mysql.connector.Error as err:
+        conn.rollback()
+        print(f"Cancel private scans error: {err}")
+        return 0
+    finally:
+        conn.close()
+
+
+if not _is_debug_reloader_parent:
+    _cancel_queued_private_scans()
+
+
 def _requeue_private_scans(scan_id: int | None = None, include_running: bool = False) -> int:
     conn = get_db_connection()
     if conn is None:
@@ -2452,8 +2487,6 @@ def profile():
             current_six_k=current_six_k,
             is_coxswain=is_coxswain,
             predictions_enabled=predictions_enabled,
-            scan_state=_private_scan_state(None),
-            scan_week_choices=(1, 2, 4, 8, 12),
         )
 
     if request.method == "POST":
@@ -2521,7 +2554,6 @@ def profile():
             conn.close()
         return redirect(url_for("profile"))
 
-    scan_state = _private_scan_state(None)
     try:
         _ensure_whatsapp_phone_column(conn)
         _ensure_user_profile_columns(conn)
@@ -2541,7 +2573,6 @@ def profile():
             is_coxswain = bool(row.get("is_coxswain"))
             predictions_enabled = pacing.profile_supports_predictions(row)
         cur.close()
-        scan_state = _load_private_scan_state(conn, user)
     except mysql.connector.Error as err:
         print(f"Profile load error: {err}")
     finally:
@@ -2554,76 +2585,18 @@ def profile():
         current_six_k=current_six_k,
         is_coxswain=is_coxswain,
         predictions_enabled=predictions_enabled,
-        scan_state=scan_state,
-        scan_week_choices=(1, 2, 4, 8, 12),
     )
 
 
 @login_required
 @app.route("/profile/private-scan", methods=["POST"])
 def profile_private_scan():
-    """Queue a WhatsApp import of this athlete's images only."""
-    user = session["user"]
-    try:
-        weeks = int(request.form.get("weeks") or "0")
-    except ValueError:
-        weeks = 0
-    if weeks not in (1, 2, 4, 8, 12):
-        flash("Choose how many weeks to scan.", "error")
-        return redirect(url_for("profile"))
-
-    conn = get_db_connection()
-    if conn is None:
-        flash("Database unavailable.", "error")
-        return redirect(url_for("profile"))
-    try:
-        phone = _user_whatsapp_phone(conn, user)
-        digits = re.sub(r"\D", "", phone or "")
-        if len(digits) < 10:
-            flash("Save your WhatsApp number before scanning.", "error")
-            return redirect(url_for("profile"))
-        current = _latest_private_scan(conn, user)
-        age = int(current.get("age_seconds") or 0) if current else 0
-        if (
-            current
-            and current.get("status") in ("queued", "running")
-            and age < _PRIVATE_SCAN_ACTIVE_SECONDS
-        ):
-            _wake_private_scan()
-            if current.get("status") == "running":
-                flash("Your scan is already running. This page updates as it goes.", "info")
-            else:
-                flash("Your scan is already queued. The scraper was just told to start it.", "info")
-            return redirect(url_for("profile"))
-        cur = conn.cursor()
-        cur.execute(
-            """
-            INSERT INTO private_scan_requests (username, phone, weeks, status)
-            VALUES (%s, %s, %s, 'queued')
-            """,
-            (user, digits, weeks),
-        )
-        conn.commit()
-        cur.close()
-        _wake_private_scan()
-        span = "week" if weeks == 1 else "weeks"
-        if _whatsapp_link_status().get("connected"):
-            flash(
-                f"Scan started for the last {weeks} {span}. It is picking up your messages now.",
-                "success",
-            )
-        else:
-            flash(
-                f"Scan saved for the last {weeks} {span}. "
-                "WhatsApp is not connected, so it will start as soon as the scraper is back.",
-                "info",
-            )
-    except mysql.connector.Error as err:
-        conn.rollback()
-        print(f"Private scan queue error: {err}")
-        flash("Could not queue the scan.", "error")
-    finally:
-        conn.close()
+    """Personal scans stay off so they cannot interrupt the group scrape."""
+    _cancel_queued_private_scans()
+    flash(
+        "Personal scans are turned off. Screenshots from the workouts group are picked up automatically.",
+        "info",
+    )
     return redirect(url_for("profile"))
 
 
@@ -2804,13 +2777,11 @@ def _load_user_scan(conn, username: str, scan_id: int) -> tuple[dict | None, dic
 def my_scans_list():
     user = session["user"]
     rows: list = []
-    scan_state = _private_scan_state(None)
     conn = get_db_connection()
     if conn is None:
         flash("Unable to reach the database.", "error")
     else:
         try:
-            scan_state = _load_private_scan_state(conn, user)
             phone = _user_whatsapp_phone(conn, user)
             sender_norm = ocr_processor.normalize_phone(phone)
             cur = conn.cursor(dictionary=True)
@@ -2859,7 +2830,6 @@ def my_scans_list():
     return render_template(
         "my_scans.html",
         scans=rows,
-        scan_state=scan_state,
         format_split=pacing.format_split,
         format_minutes=format_minutes,
         is_steady_workout=pacing.is_steady_state_workout,
@@ -3662,10 +3632,8 @@ def admin_whatsapp_offline():
 @app.route("/admin/whatsapp/run", methods=["POST"])
 @admin_required
 def admin_whatsapp_run():
-    """Queue a private-scan pass or a group scrape on the scraper that is already signed in."""
-    action = (request.form.get("action") or "wake").strip()
-    scan_raw = (request.form.get("scan_id") or "").strip()
-    scan_id = int(scan_raw) if scan_raw.isdigit() else None
+    """Queue a group scrape. Personal scan requests stay off."""
+    action = (request.form.get("action") or "").strip()
     if action == "group":
         try:
             _WA_GROUP_SCRAPE.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
@@ -3679,31 +3647,11 @@ def admin_whatsapp_run():
         )
         return redirect(url_for("admin_whatsapp"))
 
-    if action == "requeue":
-        link = _whatsapp_link_status()
-        changed = _requeue_private_scans(include_running=not link.get("connected"))
-        _wake_private_scan()
-        if changed:
-            lead = f"Requeued {changed} scan{'s' if changed != 1 else ''}."
-        else:
-            lead = "There were no failed scans to requeue."
-        flash(f"{lead} The signed-in scraper will pick them up. A new browser was not started.", "success")
-        return redirect(url_for("admin_whatsapp"))
-
-    if action == "requeue_one":
-        if scan_id is None:
-            flash("That scan could not be requeued.", "error")
-            return redirect(url_for("admin_whatsapp"))
-        changed = _requeue_private_scans(scan_id=scan_id, include_running=True)
-        _wake_private_scan()
-        if not changed:
-            flash("That scan was not waiting to be requeued.", "info")
-        else:
-            flash(f"Scan {scan_id} is queued again for the signed-in scraper. A new browser was not started.", "success")
-        return redirect(url_for("admin_whatsapp"))
-
-    _wake_private_scan()
-    flash("Queued scans were nudged. The signed-in scraper will run them. A new browser was not started.", "success")
+    _cancel_queued_private_scans()
+    flash(
+        "Personal scan requests are turned off, so nothing was queued. The group scrape is unchanged.",
+        "info",
+    )
     return redirect(url_for("admin_whatsapp"))
 
 

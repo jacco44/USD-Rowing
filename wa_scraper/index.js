@@ -960,30 +960,22 @@ function armPrivateScanWatcher() {
 }
 
 async function pollPrivateScans() {
-  if (_privateBusy || _replacing || _scrapeBusy || !client.pupBrowser) return;
-  if (Date.now() < _restartNotBefore) return;
-  if (!pageUsable(client.pupPage)) return;
+  if (_privateBusy || _replacing) return;
   _privateBusy = true;
   try {
     await ensurePrivateScanTable();
     const db = getPool();
-    const [rows] = await db.execute(
-      `SELECT id, username, phone, weeks
-       FROM private_scan_requests
-       WHERE status = 'queued'
-       ORDER BY id
-       LIMIT 1`
-    );
-    if (!rows.length) return;
-    const job = rows[0];
-    const [claim] = await db.execute(
+    const [result] = await db.execute(
       `UPDATE private_scan_requests
-       SET status = 'running', started_at = COALESCE(started_at, NOW())
-       WHERE id = ? AND status = 'queued'`,
-      [job.id]
+       SET status = 'error',
+           note = 'Personal scan requests are turned off.',
+           finished_at = COALESCE(finished_at, NOW())
+       WHERE status = 'queued'`
     );
-    if (!claim.affectedRows) return;
-    await runPrivateScan(job);
+    const cleared = result && result.affectedRows ? result.affectedRows : 0;
+    if (cleared) {
+      log('INFO', `Skipped ${cleared} personal scan request(s). They stay off so the group scrape can keep running.`);
+    }
   } finally {
     _privateBusy = false;
   }
