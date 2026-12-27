@@ -327,7 +327,7 @@ def load_world(conn) -> dict:
     cur.execute(
         """
         SELECT w.id, w.username, w.workout_date, w.distance_meters, w.avg_split_seconds,
-               w.machine, w.entry_status, w.break_workout_key, w.workout_key,
+               w.duration_seconds, w.machine, w.entry_status, w.break_workout_key, w.workout_key,
                w.created_at, w.interval_splits, w.label, w.logbook_url, r.id AS roster_id
         FROM erg_workouts w
         JOIN roster r ON r.claimed_by = w.username AND r.claim_status = 'approved'
@@ -362,7 +362,7 @@ def load_world(conn) -> dict:
                 rower_id=roster_id,
                 session_date=_as_date(row["workout_date"]) or today_local(),
                 meters=float(row["distance_meters"] or 0),
-                workout_type=row.get("workout_key") or None,
+                workout_type=row.get("break_workout_key") or row.get("workout_key") or None,
                 avg_split_seconds=(
                     float(row["avg_split_seconds"]) if row.get("avg_split_seconds") is not None else None
                 ),
@@ -371,6 +371,10 @@ def load_world(conn) -> dict:
                 submitted_on=created,
                 session_id=str(row["id"]),
                 interval_splits=_intervals(row.get("interval_splits")),
+                label=row.get("label") or None,
+                duration_seconds=(
+                    float(row["duration_seconds"]) if row.get("duration_seconds") is not None else None
+                ),
             )
         )
 
@@ -673,8 +677,10 @@ def scoring_blurb(config: dict) -> str:
         f"Mileage ({mileage:.0f}) is {mileage:.0f} × (this team's average meters per counted member "
         f"÷ the highest team's average). A coxswain with no RowErg meters is left out of the average; "
         f"a rower with zero meters stays in it. "
-        f"Progress ({progress:.0f}) averages rowers who have a baseline and a later session of the same "
-        f"logged workout type, then scales the same way. "
+        f"Progress ({progress:.0f}) averages rowers who have a baseline and a later threshold session "
+        f"of the same type, then scales the same way. "
+        f"Only threshold pieces such as 4x10 count. Steady-state rows and any session slower than "
+        f"1:50 /500m are left out. "
         f"Pace is the percent change in split versus that baseline, capped at ±{cap:.0%}, "
         f"using the average of the last {recent} sessions. No change scores the middle of the scale. "
         f"Challenges ({challenge:.0f}) are one number per team, entered by an admin. "

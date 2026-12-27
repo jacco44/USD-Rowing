@@ -678,8 +678,14 @@ def save_scan_workout(
         note_suffix = f"WhatsApp scan #{scan_id}"
         existing_id = scan.get("workout_id")
         created = False
+        lock_name = None
+        if not existing_id:
+            lock_name = _lock_workout_day(cur, username, workout_date)
+            existing_id = find_same_day_workout(
+                cur, username, workout_date, distance_meters, split_seconds
+            )
 
-        if existing_id:
+        if existing_id and scan.get("workout_id"):
             cur.execute(
                 "SELECT id FROM erg_workouts WHERE id = %s AND username = %s",
                 (existing_id, username),
@@ -712,6 +718,8 @@ def save_scan_workout(
                     username,
                 ),
             )
+            workout_id = int(existing_id)
+        elif existing_id:
             workout_id = int(existing_id)
         else:
             cur.execute(
@@ -753,6 +761,7 @@ def save_scan_workout(
             tuple(scan_params),
         )
         conn.commit()
+        _unlock_workout_day(cur, lock_name)
         return {
             "workout_id": workout_id,
             "rating": values["pace_rating"],
@@ -985,6 +994,125 @@ def _allow_empty_score_columns(cur, conn) -> None:
     _IMPORT_COLUMNS_READY = True
 
 
+def _split_key(split_seconds: Any) -> float | None:
+    if split_seconds is None or split_seconds == "":
+        return None
+    try:
+        return round(float(split_seconds), 1)
+    except (TypeError, ValueError):
+        return None
+
+
+def find_same_day_workout(cur, username: str, session_day, distance_meters, split_seconds) -> int | None:
+    """Return an existing workout with the same rower, day, meters, and split."""
+    split_key = _split_key(split_seconds)
+    if not username or session_day is None or distance_meters is None or split_key is None:
+        return None
+    cur.execute(
+        """
+        SELECT id FROM erg_workouts
+        WHERE username = %s
+          AND workout_date = %s
+          AND distance_meters = %s
+          AND avg_split_seconds IS NOT NULL
+          AND ROUND(avg_split_seconds, 1) = %s
+          AND (entry_status IS NULL OR entry_status <> 'rejected')
+        ORDER BY id
+        LIMIT 1
+        """,
+        (username, session_day, int(distance_meters), split_key),
+    )
+    found = cur.fetchone()
+    if not found:
+        return None
+    return int(found["id"] if isinstance(found, dict) else found[0])
+
+
+def _lock_workout_day(cur, username: str, session_day) -> str:
+    name = f"usdrowing-workout:{username}:{session_day}"[:64]
+    cur.execute("SELECT GET_LOCK(%s, 15)", (name,))
+    row = cur.fetchone()
+    locked = row[0] if not isinstance(row, dict) else next(iter(row.values()))
+    if int(locked or 0) != 1:
+        raise RuntimeError(f"Could not lock workouts for {username} on {session_day}")
+    return name
+
+
+def _unlock_workout_day(cur, name: str | None) -> None:
+    if not name:
+        return
+    try:
+        cur.execute("SELECT RELEASE_LOCK(%s)", (name,))
+        cur.fetchone()
+    except mysql.connector.Error:
+        pass
+
+
+def prune_duplicate_workouts(dry_run: bool = False) -> dict[str, Any]:
+    """Delete extra workouts that repeat the same rower, day, meters, and split.
+
+    The oldest row is kept. Scans that pointed at a removed row are moved to
+    the kept workout. Rejected rows are left alone.
+    """
+    conn = get_db_connection()
+    if conn is None:
+        return {"error": "Database unavailable", "groups": [], "removed": 0}
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute(
+            """
+            SELECT username, workout_date, distance_meters,
+                   ROUND(avg_split_seconds, 1) AS split_key,
+                   GROUP_CONCAT(id ORDER BY id) AS ids
+            FROM erg_workouts
+            WHERE distance_meters IS NOT NULL
+              AND avg_split_seconds IS NOT NULL
+              AND (entry_status IS NULL OR entry_status <> 'rejected')
+            GROUP BY username, workout_date, distance_meters, ROUND(avg_split_seconds, 1)
+            HAVING COUNT(*) > 1
+            ORDER BY workout_date, username
+            """
+        )
+        groups = []
+        removed = 0
+        affected: set[str] = set()
+        for row in cur.fetchall():
+            ids = [int(part) for part in str(row["ids"]).split(",") if part]
+            if len(ids) < 2:
+                continue
+            keep_id, extra_ids = ids[0], ids[1:]
+            groups.append({
+                "username": row["username"],
+                "workout_date": str(row["workout_date"]),
+                "distance_meters": row["distance_meters"],
+                "split_seconds": float(row["split_key"]),
+                "keep_id": keep_id,
+                "remove_ids": extra_ids,
+            })
+            if dry_run:
+                removed += len(extra_ids)
+                continue
+            for extra_id in extra_ids:
+                cur.execute(
+                    "UPDATE pending_whatsapp_scans SET workout_id = %s WHERE workout_id = %s",
+                    (keep_id, extra_id),
+                )
+                cur.execute("DELETE FROM erg_workouts WHERE id = %s", (extra_id,))
+                removed += 1
+            affected.add(row["username"])
+        if not dry_run:
+            conn.commit()
+            for username in sorted(affected):
+                recompute_streak(conn, username)
+        return {"groups": groups, "removed": removed, "error": None}
+    except mysql.connector.Error as err:
+        conn.rollback()
+        return {"groups": [], "removed": 0, "error": str(err)}
+    finally:
+        cur.close()
+        conn.close()
+
+
 def _insert_imported_workout(cur, conn, values: tuple) -> int:
     """Insert a leaderboard row. Pace and goal stay empty when the photo has neither."""
     _allow_empty_score_columns(cur, conn)
@@ -1163,22 +1291,14 @@ def log_matched_scans(scan_id: int | None = None) -> dict[str, Any]:
                 )
             piece_label = reading["piece_label"] or "WhatsApp import"
             workout_key = reading["workout_key"] or ""
-            existing_id = None
-            if distance_value is not None:
-                cur.execute(
-                    """
-                    SELECT id FROM erg_workouts
-                    WHERE username = %s AND workout_date = %s
-                      AND distance_meters = %s
-                      AND (entry_status IS NULL OR entry_status != 'rejected')
-                    ORDER BY id
-                    LIMIT 1
-                    """,
-                    (username, session_day, distance_value),
+            lock_name = _lock_workout_day(cur, username, session_day)
+            try:
+                existing_id = find_same_day_workout(
+                    cur, username, session_day, distance_value, split_seconds
                 )
-                found = cur.fetchone()
-                if found:
-                    existing_id = int(found["id"])
+            except Exception:
+                _unlock_workout_day(cur, lock_name)
+                raise
             if existing_id is None:
                 try:
                     existing_id = _insert_imported_workout(
@@ -1198,6 +1318,7 @@ def log_matched_scans(scan_id: int | None = None) -> dict[str, Any]:
                     )
                 except mysql.connector.Error as err:
                     conn.rollback()
+                    _unlock_workout_day(cur, lock_name)
                     errors.append(f"scan #{scan_key}: {err}")
                     continue
             cur.execute(
@@ -1221,6 +1342,7 @@ def log_matched_scans(scan_id: int | None = None) -> dict[str, Any]:
                 ),
             )
             conn.commit()
+            _unlock_workout_day(cur, lock_name)
             workout_ids[scan_key] = existing_id
             usernames.add(username)
             logged += 1

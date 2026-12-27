@@ -19,13 +19,14 @@ window (individual all-time only), a SkiErg piece, and a rejected piece.
 None of those change the team total. All counted RowErg meters show up on
 the all-time individual view.
 
-R1 baseline is 2:00.0 from the first two pre-window 4x10s. The last three
-in-window 4x10s average 1:54.0 (5% faster). Pace score = 66.666....
+R1 baseline is 1:50.0 from the first two pre-window 4x10s. The last three
+in-window 4x10s average 1:44.5 (5% faster). Pace score = 66.666....
 Only 4x10 of the two recommended types is done, so consistency = 50.
 Rower progress = 0.7 * 66.666... + 0.3 * 50 = 61.666....
 
 Gold rower G1 is 3% slower than a coach baseline (pace score 40) and has
 completed both recommended types (consistency 100). Progress = 58.
+Steady-state rows and splits slower than 1:50 do not enter the progress score.
 Blue's average is the higher one, so Blue gets 20 progress points and
 Gold gets 20 * 58 / (185/3) = 18.8108....
 
@@ -45,10 +46,12 @@ from break_scoring import (
     Session,
     build_competition,
     counts_as_erg,
+    counts_for_progress,
     counts_for_team,
     improvement_score,
     is_blocking_duplicate,
     meters_for,
+    progress_workout_type,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,6 +69,7 @@ SCORING = {
     "pace_weight": 0.7,
     "consistency_weight": 0.3,
     "baseline_flag_seconds_slower_than_2k_split": 40,
+    "progress_max_split_seconds": 110,
 }
 RECOMMENDED = ["4x10", "2x20"]
 
@@ -123,6 +127,53 @@ class ScoringComponentTests(unittest.TestCase):
         self.assertFalse(counts_as_erg(Session("a", WINDOW_START, status="rejected")))
         self.assertTrue(counts_as_erg(Session("a", WINDOW_START, status="flagged")))
         self.assertTrue(counts_as_erg(Session("a", WINDOW_START)))
+
+    def test_progress_keeps_threshold_and_drops_steady_or_slow_splits(self):
+        threshold = Session(
+            "a",
+            WINDOW_START,
+            meters=11000,
+            workout_type="4x10",
+            avg_split_seconds=108,
+            label="4x10:00/5:00r",
+            duration_seconds=2400,
+        )
+        steady = Session(
+            "a",
+            WINDOW_START,
+            meters=15000,
+            avg_split_seconds=108,
+            label="15,000m",
+            duration_seconds=3240,
+        )
+        slow = Session(
+            "a",
+            WINDOW_START,
+            meters=11000,
+            workout_type="4x10",
+            avg_split_seconds=111,
+            label="4x10:00/5:00r",
+            duration_seconds=2400,
+        )
+        vo2 = Session(
+            "a",
+            WINDOW_START,
+            meters=9000,
+            avg_split_seconds=104,
+            label="8x4:00/1:00r",
+            duration_seconds=1920,
+        )
+        self.assertEqual(progress_workout_type(threshold), "4x10")
+        self.assertTrue(counts_for_progress(threshold))
+        self.assertFalse(counts_for_progress(steady))
+        self.assertFalse(counts_for_progress(slow))
+        self.assertFalse(counts_for_progress(vo2))
+        self.assertEqual(
+            progress_workout_type(
+                Session("a", WINDOW_START, label="3x20:00/2:00r", avg_split_seconds=109)
+            ),
+            "3x20",
+        )
 
     def test_duplicate_ignores_rejected_rows(self):
         existing = [
@@ -219,13 +270,13 @@ class WorkedExampleTests(unittest.TestCase):
                 "R1",
                 "R1",
                 1,
-                two_k_split_seconds=70,
+                two_k_split_seconds=69,
             )
         )
         members.append(Member("gold-cox", "Gold Cox", 2, is_coxswain=True))
         members.extend(Member(f"gold-{i}", f"Gold {i}", 2) for i in range(1, 6))
         members.append(
-            Member("G1", "G1", 2, coach_baselines={"4x10": 120.0})
+            Member("G1", "G1", 2, coach_baselines={"4x10": 106.0})
         )
         self.assertEqual(sum(1 for m in members if m.team_number == 1), 8)
         self.assertEqual(sum(1 for m in members if m.team_number == 2), 7)
@@ -243,7 +294,7 @@ class WorkedExampleTests(unittest.TestCase):
                     date(2026, 12, 1),
                     8000,
                     workout_type="4x10",
-                    avg_split_seconds=120,
+                    avg_split_seconds=110,
                     session_id="b1",
                 ),
                 _session(
@@ -251,7 +302,7 @@ class WorkedExampleTests(unittest.TestCase):
                     date(2026, 12, 10),
                     8000,
                     workout_type="4x10",
-                    avg_split_seconds=120,
+                    avg_split_seconds=110,
                     session_id="b2",
                 ),
                 _session(
@@ -259,7 +310,7 @@ class WorkedExampleTests(unittest.TestCase):
                     date(2026, 12, 20),
                     5000,
                     workout_type="4x10",
-                    avg_split_seconds=114,
+                    avg_split_seconds=104.5,
                     session_id="w1",
                 ),
                 _session(
@@ -267,7 +318,7 @@ class WorkedExampleTests(unittest.TestCase):
                     date(2026, 12, 28),
                     5000,
                     workout_type="4x10",
-                    avg_split_seconds=114,
+                    avg_split_seconds=104.5,
                     session_id="w2",
                 ),
                 _session(
@@ -275,7 +326,7 @@ class WorkedExampleTests(unittest.TestCase):
                     date(2027, 1, 5),
                     4000,
                     workout_type="4x10",
-                    avg_split_seconds=114,
+                    avg_split_seconds=104.5,
                     session_id="w3",
                 ),
                 _session(
@@ -283,7 +334,7 @@ class WorkedExampleTests(unittest.TestCase):
                     date(2027, 1, 20),
                     9000,
                     workout_type="4x10",
-                    avg_split_seconds=110,
+                    avg_split_seconds=110 * (110 / 120),
                     session_id="after",
                 ),
                 _session(
@@ -309,7 +360,7 @@ class WorkedExampleTests(unittest.TestCase):
                     date(2026, 12, 18),
                     10000,
                     workout_type="4x10",
-                    avg_split_seconds=123.6,
+                    avg_split_seconds=109.18,
                     session_id="g-pace",
                 ),
                 _session(

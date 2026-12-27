@@ -43,12 +43,14 @@ Challenge points are not computed from anything in this app. Enter them on the a
 
 ## Progress
 
-For each logged workout type:
+Only threshold pieces count. That includes interval work such as 4x10, 3x20, 2x20, and 2x6k, plus zone-3 chart pieces such as a 10k. Steady-state rows do not count. A session whose total split is slower than 1:50 /500m does not count.
 
-- Baseline is the average of the first two accepted RowErg sessions of that type **before the window**. The all-time view uses the first two sessions overall. A stored coach baseline still overrides those sessions if one was saved earlier.
-- Recent pace is the average split of the last three accepted RowErg sessions of that type in the view you are looking at. If interval splits were entered, their average is used instead of the single average split.
+For each qualifying workout type:
+
+- Baseline is the average of the first two accepted threshold RowErg sessions of that type **before the window**. The all-time view uses the first two sessions overall. A stored coach baseline still overrides those sessions if one was saved earlier.
+- Recent pace is the average split of the last three accepted threshold RowErg sessions of that type in the view you are looking at. If interval splits were entered, their average is used instead of the single average split.
 - Improvement is the percent change versus baseline. Faster is positive. It is capped, then mapped onto 0–100, and a 0% change scores 50 so a flat pace is not a zero.
-- The rower score is that pace score. Only rowers with at least one comparable workout are averaged into the team.
+- The rower score is that pace score. Only rowers with at least one comparable threshold workout are averaged into the team.
 
 Two slow pieces before the window can soften a self-logged baseline, and those pieces do not add team meters. The cap limits how much that is worth, and a baseline far slower than the rower's 2k split is flagged for admin. Someone with no 2k on file can still move the baseline, up to the cap.
 

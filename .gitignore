@@ -6,3 +6,4 @@ wa_scraper/wa_login.png
 wa_scraper/private_scan.wake
 wa_scraper/.wwebjs_auth/ 
 wa_scraper/node_modules/
+wa_scraper/.env

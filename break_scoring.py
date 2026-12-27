@@ -9,8 +9,12 @@ Mileage points use per-member average meters, not the raw team total, so a
 A coxswain with no counted meters is left out of that average. A rower with
 zero meters stays in it.
 
-Progress, per workout type
---------------------------
+Progress, per threshold workout type
+------------------------------------
+Only threshold pieces count: interval work like 4x10, 3x20, or 2x6k, plus
+zone-3 chart pieces such as a 10k. Steady-state rows and any session whose
+total split is slower than 1:50 /500m are left out.
+
 baseline
     Coach-entered split if one is stored. Otherwise the average of the first
     ``baseline_session_count`` accepted RowErg sessions of that type dated
@@ -39,6 +43,7 @@ baseline up to the cap.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Mapping, Sequence
@@ -66,6 +71,45 @@ class Session:
     submitted_on: date | None = None
     session_id: str | None = None
     interval_splits: tuple[float, ...] = ()
+    label: str | None = None
+    duration_seconds: float | None = None
+
+
+# Progress uses threshold work only. 1:50 /500m is 110 seconds.
+PROGRESS_MAX_SPLIT_SECONDS = 110.0
+THRESHOLD_TIME_MIN_SECONDS = 8 * 60
+THRESHOLD_TIME_MAX_SECONDS = 30 * 60
+THRESHOLD_DIST_MIN_METERS = 5000
+THRESHOLD_DIST_MAX_METERS = 8000
+STEADY_DISTANCE_METERS = 12000
+STEADY_DURATION_SECONDS = 40 * 60
+THRESHOLD_KEYS = frozenset(
+    {
+        "4x10",
+        "ten_k",
+        "two_x_6k_20",
+        "hop",
+        "four_thirty_thirty",
+    }
+)
+STEADY_KEYS = frozenset(
+    {
+        "split_offset_plus_15",
+        "split_offset_plus_18",
+        "split_offset_plus_21",
+        "split_offset_plus_24",
+    }
+)
+_TIME_INTERVAL_RE = re.compile(
+    r"(?P<reps>\d+)\s*[x×]\s*(?P<mins>\d+)(?::(?P<secs>\d{2}))?",
+    re.I,
+)
+_DIST_INTERVAL_RE = re.compile(
+    r"(?P<reps>\d+)\s*[x×]\s*(?P<meters>\d{4,5})\b",
+    re.I,
+)
+_CLOCK_RE = re.compile(r"^(?P<mins>\d{1,2}):(?P<secs>\d{2})$")
+_TEN_K_RE = re.compile(r"\b(?:10\s*,?\s*000\s*m|10k)\b", re.I)
 
 
 def normalize_machine(value: str | None) -> str:
@@ -97,6 +141,155 @@ def effective_split(session: Session) -> float | None:
     if session.avg_split_seconds is None:
         return None
     return float(session.avg_split_seconds)
+
+
+def total_split(session: Session) -> float | None:
+    """Logged total/average split. Interval splits are only a fallback."""
+    if session.avg_split_seconds is not None:
+        return float(session.avg_split_seconds)
+    return effective_split(session)
+
+
+def _session_text(session: Session) -> str:
+    return " ".join(
+        part.strip()
+        for part in (session.workout_type or "", session.label or "")
+        if part and str(part).strip()
+    )
+
+
+def _parse_distance_interval(text: str) -> tuple[int, int] | None:
+    match = _DIST_INTERVAL_RE.search(text or "")
+    if not match:
+        return None
+    meters = int(match.group("meters"))
+    if meters < 1000:
+        return None
+    return int(match.group("reps")), meters
+
+
+def _parse_time_interval(text: str) -> tuple[int, int] | None:
+    if _parse_distance_interval(text):
+        return None
+    match = _TIME_INTERVAL_RE.search(text or "")
+    if not match:
+        return None
+    reps = int(match.group("reps"))
+    mins = int(match.group("mins"))
+    secs = match.group("secs")
+    if secs is None:
+        if mins > 60:
+            return None
+        work = mins * 60
+    else:
+        work = mins * 60 + int(secs)
+    if work <= 0:
+        return None
+    return reps, work
+
+
+def _continuous_clock_seconds(session: Session) -> int | None:
+    for raw in (session.workout_type, session.label):
+        text = (raw or "").strip()
+        match = _CLOCK_RE.match(text)
+        if match:
+            return int(match.group("mins")) * 60 + int(match.group("secs"))
+    return None
+
+
+def _is_ten_k(session: Session) -> bool:
+    key = (session.workout_type or "").strip()
+    if key in {"ten_k", "10k"}:
+        return True
+    return bool(_TEN_K_RE.search(_session_text(session)))
+
+
+def normalize_progress_key(value: str | None) -> str | None:
+    """Stable progress identity for a stored key or piece label."""
+    text = (value or "").strip()
+    if not text:
+        return None
+    dummy = Session(rower_id="", session_date=date.min, workout_type=text, label=text)
+    return progress_workout_type(dummy)
+
+
+def progress_workout_type(session: Session) -> str | None:
+    """Threshold identity used to compare like pieces. None if this is not threshold."""
+    key = (session.workout_type or "").strip()
+    if key in THRESHOLD_KEYS:
+        return "4x10" if key == "4x10" else key
+    text = _session_text(session)
+    dist = _parse_distance_interval(text)
+    if dist:
+        reps, meters = dist
+        if reps >= 2 and THRESHOLD_DIST_MIN_METERS <= meters <= THRESHOLD_DIST_MAX_METERS:
+            return f"{reps}x{meters}"
+        return None
+    timed = _parse_time_interval(text)
+    if timed:
+        reps, work = timed
+        if reps >= 2 and THRESHOLD_TIME_MIN_SECONDS <= work <= THRESHOLD_TIME_MAX_SECONDS:
+            minutes = work // 60
+            return "4x10" if reps == 4 and minutes == 10 else f"{reps}x{minutes}"
+        return None
+    if _is_ten_k(session):
+        return "ten_k"
+    clock = _continuous_clock_seconds(session)
+    if clock is not None and 20 * 60 <= clock <= 30 * 60:
+        return f"{clock // 60}:00"
+    if key in {"20:00", "30:00"}:
+        return key
+    return None
+
+
+def session_duration_seconds(session: Session) -> float | None:
+    if session.duration_seconds is not None and float(session.duration_seconds) > 0:
+        return float(session.duration_seconds)
+    split = total_split(session)
+    if session.meters and split:
+        return (float(session.meters) / 500.0) * split
+    return None
+
+
+def is_steady_for_progress(session: Session) -> bool:
+    """Steady volume does not feed the progress score."""
+    key = (session.workout_type or "").strip()
+    if key in STEADY_KEYS:
+        return True
+    if progress_workout_type(session):
+        return False
+    duration = session_duration_seconds(session)
+    if duration is not None and duration > STEADY_DURATION_SECONDS:
+        return True
+    if float(session.meters or 0) >= STEADY_DISTANCE_METERS and not _is_ten_k(session):
+        return True
+    return False
+
+
+def counts_for_progress(
+    session: Session,
+    max_split: float = PROGRESS_MAX_SPLIT_SECONDS,
+) -> bool:
+    """Threshold RowErg with a total split of 1:50 or faster."""
+    if not counts_as_erg(session):
+        return False
+    split = total_split(session)
+    if split is None or split > float(max_split):
+        return False
+    if is_steady_for_progress(session):
+        return False
+    return progress_workout_type(session) is not None
+
+
+def _coach_baseline_split(member: Member, workout_type: str) -> float | None:
+    baselines = member.coach_baselines or {}
+    direct = baselines.get(workout_type)
+    if direct is not None and float(direct) > 0:
+        return float(direct)
+    for key, value in baselines.items():
+        if normalize_progress_key(key) == workout_type and value is not None and float(value) > 0:
+            return float(value)
+    return None
 
 
 def in_window(session: Session, start: date | None, end: date | None) -> bool:
@@ -236,17 +429,18 @@ def _baseline(
     scope: str,
     window_start: date | None,
     baseline_count: int,
+    max_split: float,
 ) -> tuple[float | None, str | None, list[Session]]:
-    coach = member.coach_baselines.get(workout_type) if member.coach_baselines else None
-    if coach is not None and float(coach) > 0:
-        return float(coach), "coach", []
+    coach = _coach_baseline_split(member, workout_type)
+    if coach is not None:
+        return coach, "coach", []
 
     pool = [
         s
         for s in sessions
         if s.rower_id == member.member_id
-        and s.workout_type == workout_type
-        and counts_as_erg(s)
+        and progress_workout_type(s) == workout_type
+        and counts_for_progress(s, max_split)
         and effective_split(s) is not None
     ]
     if scope == "window":
@@ -271,12 +465,13 @@ def _recent_split(
     window_end: date | None,
     recent_n: int,
     exclude_ids: set[str],
+    max_split: float,
 ) -> float | None:
     pool = []
     for session in sessions:
-        if session.rower_id != member.member_id or session.workout_type != workout_type:
+        if session.rower_id != member.member_id or progress_workout_type(session) != workout_type:
             continue
-        if not counts_as_erg(session) or effective_split(session) is None:
+        if not counts_for_progress(session, max_split) or effective_split(session) is None:
             continue
         if session.session_id and session.session_id in exclude_ids:
             continue
@@ -327,19 +522,21 @@ def member_progress(
     pace_weight = float(scoring.get("pace_weight", 0.7))
     consistency_weight = float(scoring.get("consistency_weight", 0.3))
     flag_gap = float(scoring.get("baseline_flag_seconds_slower_than_2k_split", 40))
+    max_split = float(scoring.get("progress_max_split_seconds", PROGRESS_MAX_SPLIT_SECONDS))
 
     tracked = [key for key in recommended if key]
     use_consistency = bool(tracked)
     if not tracked:
-        tracked = sorted(
-            {
-                session.workout_type
-                for session in sessions
-                if session.rower_id == member.member_id
-                and session.workout_type
-                and counts_as_erg(session)
-            }
-        )
+        found = {
+            progress_workout_type(session)
+            for session in sessions
+            if session.rower_id == member.member_id and counts_for_progress(session, max_split)
+        }
+        for key in member.coach_baselines or {}:
+            normalized = normalize_progress_key(key)
+            if normalized:
+                found.add(normalized)
+        tracked = sorted(key for key in found if key)
 
     type_rows = []
     pace_scores: list[float] = []
@@ -352,6 +549,7 @@ def member_progress(
             scope=scope,
             window_start=window_start,
             baseline_count=baseline_count,
+            max_split=max_split,
         )
         exclude = {s.session_id for s in used if s.session_id}
         recent = None
@@ -366,6 +564,7 @@ def member_progress(
                 window_end=window_end,
                 recent_n=recent_n,
                 exclude_ids=exclude,
+                max_split=max_split,
             )
             if recent is not None:
                 score = improvement_score(baseline, recent, cap)
